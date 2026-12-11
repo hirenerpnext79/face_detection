@@ -1,1 +1,1 @@
-recursive-include hns_face_detection *.json *.js *.py *.md *.txt *.css *.html
+recursive-include hns_face_biometric *.json *.js *.py *.md *.txt *.css *.html

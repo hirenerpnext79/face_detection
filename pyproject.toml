@@ -3,8 +3,8 @@ requires = ["flit_core >=3.4,<4"]
 build-backend = "flit_core.buildapi"
 
 [project]
-name = "hns_face_detection"
-authors = [{name = "HNS Face Detection"}]
+name = "hns_face_biometric"
+authors = [{name = "Hns Face Biometric"}]
 description = "Face identification and manually confirmed ERPNext employee check-in/out for Frappe v15"
 requires-python = ">=3.10"
 readme = "README.md"
@@ -32,7 +32,7 @@ packages = [
 ]
 
 [tool.flit.module]
-name = "hns_face_detection"
+name = "hns_face_biometric"
 
 [tool.bench.frappe-dependencies]
 frappe = ">=15.0.0,<16.0.0"

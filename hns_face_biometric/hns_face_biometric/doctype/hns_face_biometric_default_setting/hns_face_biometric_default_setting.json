@@ -1,0 +1,97 @@
+{
+ "actions": [],
+ "creation": "2026-12-11 12:32:47.942837",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "mode",
+  "punching_category",
+  "refresh_log_seconds",
+  "column_break_tnwp",
+  "auto_detect",
+  "manual_mode",
+  "auto_confirm",
+  "required_notes"
+ ],
+ "fields": [
+  {
+   "default": "1",
+   "fieldname": "auto_detect",
+   "fieldtype": "Check",
+   "label": "Auto Detect"
+  },
+  {
+   "default": "IN",
+   "fieldname": "mode",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Mode",
+   "options": "IN\nOUT",
+   "reqd": 1
+  },
+  {
+   "default": "Attendance",
+   "fieldname": "punching_category",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Punching Category",
+   "options": "Attendance\nBio-Break\nMeal\nField\nPersonal",
+   "reqd": 1
+  },
+  {
+   "default": "1",
+   "fieldname": "manual_mode",
+   "fieldtype": "Check",
+   "label": "Manual Mode"
+  },
+  {
+   "default": "10",
+   "fieldname": "refresh_log_seconds",
+   "fieldtype": "Int",
+   "label": "Refresh Log (Seconds)",
+   "non_negative": 1
+  },
+  {
+   "fieldname": "column_break_tnwp",
+   "fieldtype": "Column Break"
+  },
+  {
+   "default": "1",
+   "fieldname": "auto_confirm",
+   "fieldtype": "Check",
+   "label": "Auto Confirm"
+  },
+  {
+   "default": "1",
+   "fieldname": "required_notes",
+   "fieldtype": "Check",
+   "label": "Required Notes?"
+  }
+ ],
+ "grid_page_length": 50,
+ "index_web_pages_for_search": 1,
+ "issingle": 1,
+ "links": [],
+ "modified": "2026-12-11 13:56:21.940191",
+ "modified_by": "Administrator",
+ "module": "Hns Face Biometric",
+ "name": "Hns Face Biometric Default Setting",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "print": 1,
+   "read": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  }
+ ],
+ "row_format": "Dynamic",
+ "rows_threshold_for_grid_search": 20,
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}

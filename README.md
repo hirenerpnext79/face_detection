@@ -1,4 +1,4 @@
-# Face Detection for ERPNext / Frappe v15
+# Hns Face Biometric for ERPNext / Frappe v15
 
 AI-powered facial recognition attendance system for ERPNext and Mobile Applications using InsightFace and OpenCV.
 
@@ -17,11 +17,11 @@ sudo apt install -y libgl1 libglib2.0-0 libsm6 libxext6 libxrender1
 
 ## Purpose
 
-1. **Face Profile Enrollment**: Enroll employee face vectors either via web camera capture, mobile camera photo, or direct photo attachment in `Employee Face Profile`.
-2. **Desk Face Detection**: Dedicated Workspace (`/app/face-detection`) and live camera kiosk page (`/app/face-detection-kiosk`) for real-time employee identification and IN/OUT check-in.
+1. **Face Profile Enrollment**: Enroll employee face vectors either via web camera capture, mobile camera photo, or direct photo attachment in `Hns Face Biometric Employee Profile`.
+2. **Desk Face Biometric**: Dedicated Workspace (`/app/hns-face-biometric`) and live camera kiosk page (`/app/hns-face-biometric-page`) for real-time employee identification and IN/OUT check-in.
 3. **Mobile App Integration**: Dedicated REST APIs allowing mobile applications to capture face photos, perform 1:1 or 1:N face detection, and automatically record attendance check-in and check-out logs.
 4. **Attendance Storage**:
-   - Stores full history in `Face Detection Log` (includes Employee, Time, Log Type, Similarity Score).
+   - Stores full history in `Hns Face Biometric Log` (includes Employee, Time, Log Type, Similarity Score).
    - If ERPNext `Employee Checkin` exists (e.g. from HRMS), also writes to `Employee Checkin` for auto-attendance and shift processing.
 
 ---
@@ -50,12 +50,12 @@ To prevent proxy attendance using mobile screen photos, printed pictures, or pap
 
 ---
 
-All endpoints are whitelisted under `hns_face_detection.api.*`.
+All endpoints are whitelisted under `hns_face_biometric.api.*`.
 
 ### 1. Face Identification (1:N Match)
 Identifies employee face from webcam or mobile frame, checks daily status, and issues a secure confirmation token.
 
-- **Endpoint**: `/api/method/hns_face_detection.api.identify_employee`
+- **Endpoint**: `/api/method/hns_face_biometric.api.identify_employee`
 - **Method**: `POST`
 - **Parameters**:
   - `image_data`: Base64 string / Data URL (`data:image/jpeg;base64,...`)
@@ -80,7 +80,7 @@ Identifies employee face from webcam or mobile frame, checks daily status, and i
 ### 2. Attendance Confirmation
 Confirms attendance using the issued confirmation token.
 
-- **Endpoint**: `/api/method/hns_face_detection.api.confirm_attendance`
+- **Endpoint**: `/api/method/hns_face_biometric.api.confirm_attendance`
 - **Method**: `POST`
 - **Parameters**:
   - `confirmation_token`: 32-character hexadecimal token
@@ -107,7 +107,7 @@ Confirms attendance using the issued confirmation token.
 ### 3. Face Profile Enrollment
 Enrolls or replaces an employee's face vector.
 
-- **Endpoint**: `/api/method/hns_face_detection.api.enroll_face`
+- **Endpoint**: `/api/method/hns_face_biometric.api.enroll_face`
 - **Method**: `POST`
 - **Parameters**:
   - `employee`: Employee ID
@@ -131,7 +131,7 @@ Enrolls or replaces an employee's face vector.
 ### 4. Today's Attendance & Next Action
 Fetches the employee's check-in / check-out history for today and the next expected action.
 
-- **Endpoint**: `/api/method/hns_face_detection.api.get_today_attendance`
+- **Endpoint**: `/api/method/hns_face_biometric.api.get_today_attendance`
 - **Method**: `POST`
 - **Parameters**:
   - `employee`: Optional Employee ID (defaults to session user's employee)
@@ -161,7 +161,7 @@ Fetches the employee's check-in / check-out history for today and the next expec
 ### 5. Profile Status Check
 Checks if an employee has an active enrolled face embedding.
 
-- **Endpoint**: `/api/method/hns_face_detection.api.get_face_profile_status`
+- **Endpoint**: `/api/method/hns_face_biometric.api.get_face_profile_status`
 - **Method**: `POST`
 - **Parameters**:
   - `employee`: Employee ID
@@ -185,7 +185,7 @@ A cross-platform Flutter mobile application is located in `face_detection_mobile
 
 ### Features
 1. **Live Camera Face Scanner**: Biometric oval viewfinder with front/rear camera toggle and auto-scan mode.
-2. **Real-time Verification**: Captures face frame, converts to base64, identifies employee via `hns_face_detection.api.identify_employee`, and confirms punch via `hns_face_detection.api.confirm_attendance`.
+2. **Real-time Verification**: Captures face frame, converts to base64, identifies employee via `hns_face_biometric.api.identify_employee`, and confirms punch via `hns_face_biometric.api.confirm_attendance`.
 3. **Smart Response Handling**:
    - **Success**: Displays employee name, badge (IN/OUT), and similarity percentage.
    - **Already Completed**: Informs user if both IN and OUT entries are already logged today.

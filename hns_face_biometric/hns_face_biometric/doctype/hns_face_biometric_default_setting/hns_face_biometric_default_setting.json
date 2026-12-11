@@ -8,12 +8,19 @@
   "punching_category",
   "refresh_log_seconds",
   "column_break_tnwp",
+  "is_face_biometric_setting_apply",
   "auto_detect",
   "manual_mode",
   "auto_confirm",
   "required_notes"
  ],
  "fields": [
+  {
+   "default": "1",
+   "fieldname": "is_face_biometric_setting_apply",
+   "fieldtype": "Check",
+   "label": "Is Face Biometric Setting Apply"
+  },
   {
    "default": "1",
    "fieldname": "auto_detect",
@@ -72,7 +79,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-11 13:56:21.940191",
+ "modified": "2026-12-11 16:10:00.000000",
  "modified_by": "Administrator",
  "module": "Hns Face Biometric",
  "name": "Hns Face Biometric Default Setting",

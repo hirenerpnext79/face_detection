@@ -185,21 +185,24 @@ def find_best_match(probe_embedding):
         return None
 
 
-def get_employee_today_logs(employee):
+def get_employee_today_logs(employee, punch_category=None):
     try:
         today_date = today()
+        filters = {
+            "employee": employee,
+            "action": ["!=", "Reject"],
+            "time": [">=", f"{today_date} 00:00:00"],
+        }
+        if punch_category:
+            filters["punch_category"] = punch_category
         logs = frappe.db.get_all(
             "Hns Face Biometric Log",
-            filters={
-                "employee": employee,
-                "action": ["!=", "Reject"],
-                "time": [">=", f"{today_date} 00:00:00"],
-            },
-            fields=["name", "log_type", "time"],
+            filters=filters,
+            fields=["name", "log_type", "time", "punch_category"],
             order_by="time asc, creation asc",
         )
 
-        if not logs and frappe.db.exists("DocType", "Employee Checkin"):
+        if not logs and not punch_category and frappe.db.exists("DocType", "Employee Checkin"):
             logs = frappe.db.get_all(
                 "Employee Checkin",
                 filters={
@@ -215,16 +218,43 @@ def get_employee_today_logs(employee):
         return []
 
 
-def check_today_attendance_status(employee, logs=None):
+def _filter_logs_by_category(logs, punch_category=None):
+    if not logs or not punch_category:
+        return logs or []
+    return [row for row in logs if (row.get("punch_category") or "Attendance") == punch_category]
+
+
+def _filter_logs_for_window(logs, matched_window):
+    category = matched_window["punching_category"]
+    cat_logs = _filter_logs_by_category(logs, category)
+    if category == "Attendance":
+        return cat_logs
+    scoped = []
+    for row in cat_logs:
+        if not row.get("time"):
+            continue
+        log_sec = _time_to_seconds(get_datetime(row.time).time())
+        if log_sec is not None and _is_time_in_window(
+            log_sec,
+            matched_window["from_sec"],
+            matched_window["to_sec"],
+            extra_sec=matched_window["extra_sec"],
+        ):
+            scoped.append(row)
+    return scoped
+
+
+def check_today_attendance_status(employee, logs=None, punch_category=None):
     try:
-        today_logs = logs if logs is not None else get_employee_today_logs(employee)
-        last_log_type = today_logs[-1].log_type if today_logs else None
+        today_logs = logs if logs is not None else get_employee_today_logs(employee, punch_category=punch_category)
+        scoped_logs = _filter_logs_by_category(today_logs, punch_category=punch_category)
+        last_log_type = scoped_logs[-1].log_type if scoped_logs else None
         next_action = "OUT" if last_log_type == "IN" else "IN"
         return {
             "completed": False,
             "next_action": next_action,
             "message": None,
-            "logs_count": len(today_logs),
+            "logs_count": len(scoped_logs),
         }
     except Exception:
         frappe.log_error(frappe.get_traceback(), "Hns Face Biometric: check_today_attendance_status error")
@@ -256,6 +286,12 @@ def _is_time_in_window(now_sec, from_sec, to_sec, extra_sec=0):
     return now_sec >= from_sec or now_sec <= (end_sec % 86400)
 
 
+def _window_duration_sec(item):
+    from_sec = item["from_sec"]
+    to_sec = item["to_sec"]
+    return (to_sec - from_sec) if to_sec >= from_sec else (86400 - from_sec + to_sec)
+
+
 def _get_shift_windows(setting_doc, shift_type, punch_category=None):
     windows = []
     for row in (setting_doc.face_biometric_shift_setting or []):
@@ -280,18 +316,76 @@ def _get_shift_windows(setting_doc, shift_type, punch_category=None):
     return windows
 
 
-def _find_current_shift_window(windows, now_sec, is_out_entry):
-    for item in windows:
-        extra_sec = item["extra_sec"] if is_out_entry else 0
-        if _is_time_in_window(now_sec, item["from_sec"], item["to_sec"], extra_sec=extra_sec):
-            return item
-    return None
-
-
-def _check_repeat_delay(today_logs, now_dt, repeat_delay, next_action):
-    if repeat_delay <= 0 or not today_logs:
+def _find_current_shift_window(windows, now_sec, all_today_logs=None):
+    candidates = [
+        item for item in windows
+        if _is_time_in_window(now_sec, item["from_sec"], item["to_sec"], extra_sec=item["extra_sec"])
+    ]
+    if not candidates:
         return None
-    last_log = today_logs[-1]
+    if len(candidates) == 1:
+        return candidates[0]
+
+    def _priority(item):
+        cat_logs = _filter_logs_for_window(all_today_logs, item)
+        has_open_in = bool(cat_logs and (cat_logs[-1].log_type or "").upper() == "IN")
+        in_core_range = _is_time_in_window(now_sec, item["from_sec"], item["to_sec"], extra_sec=0)
+        return (
+            0 if has_open_in else 1,
+            0 if in_core_range else 1,
+            _window_duration_sec(item),
+            item["from_sec"],
+        )
+
+    candidates.sort(key=_priority)
+    return candidates[0]
+
+
+def _format_sec_hhmm(sec):
+    total = int(sec) % 86400
+    hours24 = total // 3600
+    minutes = (total % 3600) // 60
+    ampm = "PM" if hours24 >= 12 else "AM"
+    hours12 = hours24 % 12 or 12
+    return f"{hours12:02d}:{minutes:02d} {ampm}"
+
+
+def _format_window_line(item):
+    line = f"{item['punching_category']}: {_format_sec_hhmm(item['from_sec'])} - {_format_sec_hhmm(item['to_sec'])}"
+    if item["repeat_delay"] > 0:
+        grace_end = _format_sec_hhmm((item["to_sec"] + item["extra_sec"]) % 86400)
+        line += f" (OUT allowed until {grace_end}, +{int(item['repeat_delay'])}m delay)"
+    return line
+
+
+def _build_window_logic_details(setting_name, emp_shift, effective_action, punch_category, now_dt, matched_window=None, rule_text=None):
+    details = {
+        "setting": setting_name,
+        "shift": emp_shift,
+        "mode": (effective_action or "AUTO").upper(),
+        "category": (matched_window["punching_category"] if matched_window else punch_category) or "Any configured category",
+        "current_time": format_time(now_dt, "hh:mm a"),
+    }
+    if matched_window:
+        details["windows"] = [_format_window_line(matched_window)]
+    if rule_text:
+        details["rule"] = rule_text
+    elif matched_window:
+        is_out = (effective_action or "").upper() == "OUT"
+        details["rule"] = (
+            "OUT punch requires time between From and (To + Repeat Delay) and Repeat Delay elapsed after last punch."
+            if is_out
+            else "IN punch requires time strictly between From and To (before grace period)."
+        )
+    else:
+        details["rule"] = f"No configured range covers {format_time(now_dt, 'hh:mm a')} for shift '{emp_shift}'."
+    return details
+
+
+def _check_repeat_delay(category_logs, now_dt, repeat_delay, next_action, matched_window, setting_name="", emp_shift=""):
+    if repeat_delay <= 0 or not category_logs:
+        return None
+    last_log = category_logs[-1]
     last_log_dt = get_datetime(last_log.time)
     allowed_after = last_log_dt + timedelta(minutes=repeat_delay)
     if now_dt >= allowed_after:
@@ -299,10 +393,15 @@ def _check_repeat_delay(today_logs, now_dt, repeat_delay, next_action):
     allowed_str = format_time(allowed_after, "hh:mm:ss a")
     last_str = format_time(last_log_dt, "hh:mm a")
     last_type = last_log.log_type or "IN"
+    category = matched_window["punching_category"]
     if next_action == "OUT":
-        msg = f"IN punch already recorded at {last_str}. OUT punch allowed after {allowed_str}."
+        msg = f"{category} IN recorded at {last_str}. OUT allowed after {allowed_str}."
     else:
-        msg = f"Last {last_type} punch recorded at {last_str}. Next {next_action} punch allowed after {allowed_str}."
+        msg = f"Last {category} {last_type} recorded at {last_str}. Next {next_action} allowed after {allowed_str}."
+    rule_text = (
+        f"Current range {category} ({_format_sec_hhmm(matched_window['from_sec'])} - {_format_sec_hhmm(matched_window['to_sec'])}) "
+        f"requires {int(repeat_delay)}m repeat delay after {last_type} at {last_str} (allowed at {allowed_str})."
+    )
     return {
         "valid": False,
         "out_time_blocked": True,
@@ -311,13 +410,38 @@ def _check_repeat_delay(today_logs, now_dt, repeat_delay, next_action):
         "last_log_type": last_type,
         "next_action": next_action,
         "message": msg,
+        "details": _build_window_logic_details(
+            setting_name,
+            emp_shift,
+            next_action,
+            category,
+            now_dt,
+            matched_window=matched_window,
+            rule_text=rule_text,
+        ),
     }
 
 
-def validate_biometric_setting(employee_doc, next_action, punch_category=None, today_logs=None):
+def validate_biometric_setting(employee_doc, next_action=None, punch_category=None, today_logs=None):
     try:
+        default_settings = frappe.get_single("Hns Face Biometric Default Setting")
+        is_setting_apply = frappe.utils.cint(default_settings.is_face_biometric_setting_apply)
+        requested_action = (next_action or "").strip().upper()
+        requested_category = (punch_category or "").strip()
+
+        if not is_setting_apply:
+            resolved_action = requested_action if requested_action in ("IN", "OUT") else (default_settings.mode or "IN").upper()
+            resolved_category = requested_category or default_settings.punching_category or "Attendance"
+            return {
+                "valid": True,
+                "punch_category": resolved_category,
+                "next_action": resolved_action,
+                "setting_applied": False,
+            }
+
         if not frappe.db.exists("DocType", "Hns Face Biometric Setting"):
-            return {"valid": True, "punch_category": punch_category}
+            resolved_action = requested_action if requested_action in ("IN", "OUT") else "IN"
+            return {"valid": True, "punch_category": requested_category or "Attendance", "next_action": resolved_action, "setting_applied": False}
 
         emp_label = f"{employee_doc.employee_name} ({employee_doc.name})" if employee_doc.employee_name else employee_doc.name
         company = employee_doc.company
@@ -332,6 +456,9 @@ def validate_biometric_setting(employee_doc, next_action, punch_category=None, t
             return {
                 "valid": False,
                 "message": f"Employee {emp_label} is missing {', '.join(missing_fields)}.",
+                "details": {
+                    "rule": f"Employee record must have Company ({company or 'Missing'}), Branch ({branch or 'Missing'}), and Department ({department or 'Missing'})."
+                },
             }
 
         setting_name = frappe.db.get_value(
@@ -343,6 +470,9 @@ def validate_biometric_setting(employee_doc, next_action, punch_category=None, t
             return {
                 "valid": False,
                 "message": f"No Hns Face Biometric Setting found for Company '{company}', Branch '{branch}', Department '{department}'.",
+                "details": {
+                    "rule": f"Matched against Hns Face Biometric Setting where Company='{company}', Branch='{branch}', Department='{department}'."
+                },
             }
 
         emp_shift = employee_doc.default_shift
@@ -350,6 +480,10 @@ def validate_biometric_setting(employee_doc, next_action, punch_category=None, t
             return {
                 "valid": False,
                 "message": f"Employee {emp_label} has no default shift assigned.",
+                "details": {
+                    "setting": setting_name,
+                    "rule": "Employee record requires a Default Shift to resolve allowed punch windows.",
+                },
             }
 
         setting_doc = frappe.get_doc("Hns Face Biometric Setting", setting_name)
@@ -358,36 +492,82 @@ def validate_biometric_setting(employee_doc, next_action, punch_category=None, t
             return {
                 "valid": False,
                 "message": f"Shift '{emp_shift}' is not configured in Hns Face Biometric Setting ({setting_name}).",
+                "details": {
+                    "setting": setting_name,
+                    "shift": emp_shift,
+                    "rule": f"No rows with Shift Type='{emp_shift}' found in {setting_name}.",
+                },
             }
-
-        if punch_category:
-            shift_windows = _get_shift_windows(setting_doc, emp_shift, punch_category=punch_category)
-            if not shift_windows:
-                return {
-                    "valid": False,
-                    "message": f"Punch category '{punch_category}' is not configured for shift '{emp_shift}' in {setting_name}.",
-                }
 
         now_dt = now_datetime()
         now_sec = _time_to_seconds(now_dt.time())
-        is_out_entry = (next_action or "").upper() == "OUT"
-        matched_window = _find_current_shift_window(shift_windows, now_sec, is_out_entry)
+        now_str = format_time(now_dt, "hh:mm a")
+        all_today_logs = today_logs if today_logs is not None else get_employee_today_logs(employee_doc.name)
+
+        matched_window = _find_current_shift_window(shift_windows, now_sec, all_today_logs=all_today_logs)
         if not matched_window:
             return {
                 "valid": False,
-                "message": f"Punching at {format_time(now_dt, 'hh:mm a')} is outside allowed time for shift '{emp_shift}'.",
+                "message": f"Punching at {now_str} is outside allowed time for shift '{emp_shift}'.",
+                "details": _build_window_logic_details(
+                    setting_name,
+                    emp_shift,
+                    "AUTO",
+                    None,
+                    now_dt,
+                    matched_window=None,
+                    rule_text=f"Current time {now_str} does not fall inside any configured range for shift '{emp_shift}'.",
+                ),
             }
 
-        logs = today_logs if today_logs is not None else get_employee_today_logs(employee_doc.name)
-        blocked = _check_repeat_delay(logs, now_dt, matched_window["repeat_delay"], next_action)
+        window_category = matched_window["punching_category"]
+        window_logs = _filter_logs_for_window(all_today_logs, matched_window)
+        last_cat_type = (window_logs[-1].log_type or "").upper() if window_logs else ""
+        effective_action = "OUT" if last_cat_type == "IN" else "IN"
+
+        from_str = _format_sec_hhmm(matched_window["from_sec"])
+        to_str = _format_sec_hhmm(matched_window["to_sec"])
+        grace_str = _format_sec_hhmm((matched_window["to_sec"] + matched_window["extra_sec"]) % 86400)
+        in_core_window = _is_time_in_window(now_sec, matched_window["from_sec"], matched_window["to_sec"], extra_sec=0)
+
+        if effective_action == "IN" and not in_core_window:
+            rule_text = (
+                f"IN is allowed only between {from_str} and {to_str}. "
+                f"Current time {now_str} is in the OUT-only extension ({to_str} - {grace_str}) with no active {window_category} IN entry."
+            )
+            return {
+                "valid": False,
+                "message": f"{window_category} IN is only allowed between {from_str} and {to_str} (OUT allowed until {grace_str} after an IN punch).",
+                "details": _build_window_logic_details(
+                    setting_name,
+                    emp_shift,
+                    "IN",
+                    window_category,
+                    now_dt,
+                    matched_window=matched_window,
+                    rule_text=rule_text,
+                ),
+            }
+
+        blocked = _check_repeat_delay(
+            window_logs,
+            now_dt,
+            matched_window["repeat_delay"],
+            effective_action,
+            matched_window,
+            setting_name=setting_name,
+            emp_shift=emp_shift,
+        )
         if blocked:
             return blocked
 
         return {
             "valid": True,
-            "punch_category": matched_window["punching_category"] or punch_category or "Attendance",
+            "punch_category": window_category or "Attendance",
+            "next_action": effective_action,
             "shift_type": emp_shift,
             "setting_name": setting_name,
+            "setting_applied": True,
         }
     except Exception:
         frappe.log_error(frappe.get_traceback(), "Hns Face Biometric: validate_biometric_setting failed")
@@ -418,7 +598,21 @@ def extract_coordinates(log_input, latitude=None, longitude=None):
     return activity_dict, lat_str, lon_str
 
 
-def record_attendance_log(employee, log_type, similarity=None, punch_category=None, employee_name=None, notes=None, longitude=None, latitude=None, log=None, designation=None, department=None, resolve_employee_fn=None):
+def extract_battery_percentage(log_input, battery_percentage=None):
+    activity_dict = log_input if isinstance(log_input, dict) else parse_activity_log(log_input)
+    val = battery_percentage if battery_percentage not in (None, "") else activity_dict.get("battery_percentage")
+    if val in (None, "") and isinstance(activity_dict.get("battery"), dict):
+        batt = activity_dict.get("battery")
+        val = batt.get("percentage") if batt.get("percentage") not in (None, "") else batt.get("level")
+    if val in (None, ""):
+        return None
+    text = str(val).strip()
+    if text and not text.endswith("%") and text.replace(".", "", 1).isdigit():
+        text = f"{text}%"
+    return text or None
+
+
+def record_attendance_log(employee, log_type, similarity=None, punch_category=None, employee_name=None, notes=None, longitude=None, latitude=None, log=None, designation=None, department=None, resolve_employee_fn=None, battery_percentage=None):
     try:
         checkin_time = now_datetime()
         if not employee_name and resolve_employee_fn:
@@ -432,6 +626,7 @@ def record_attendance_log(employee, log_type, similarity=None, punch_category=No
             punch_category = gate_settings.punch_category if gate_settings and gate_settings.punch_category else "Attendance"
 
         activity_dict, eff_latitude, eff_longitude = extract_coordinates(log, latitude, longitude)
+        eff_battery = extract_battery_percentage(activity_dict, battery_percentage)
 
         log_data = {
             "doctype": "Hns Face Biometric Log",
@@ -451,6 +646,8 @@ def record_attendance_log(employee, log_type, similarity=None, punch_category=No
             log_data["longitude"] = eff_longitude
         if eff_latitude:
             log_data["latitude"] = eff_latitude
+        if eff_battery:
+            log_data["battery_percentage"] = eff_battery
 
         log_doc = frappe.get_doc(log_data)
         log_doc.insert(ignore_permissions=True)
@@ -505,10 +702,7 @@ def enroll_employee_face(emp_info, image_data, re_enroll=0):
     if existing_profile and existing_profile.is_enrolled and existing_profile.embedding and not frappe.utils.cint(re_enroll):
         return {
             "ok": False,
-            "status": "warning",
             "already_enrolled": True,
-            "employee": emp_info.name,
-            "employee_name": emp_info.employee_name or emp_info.name,
             "message": f"Face profile is already enrolled for this employee ({emp_info.name}).",
         }
 
@@ -538,15 +732,15 @@ def enroll_employee_face(emp_info, image_data, re_enroll=0):
     frappe.db.commit()
     return {
         "ok": True,
-        "status": "success",
-        "employee": emp_info.name,
-        "employee_name": emp_info.employee_name,
-        "face_photo": face_photo_url,
         "message": f"Face profile enrolled successfully for {emp_info.name}.",
+        "data": {
+            "employee": emp_info.name,
+            "face_photo": face_photo_url,
+        },
     }
 
 
-def authenticate_face(image_data, resolve_employee_fn):
+def authenticate_face(image_data, resolve_employee_fn, punch_category=None, log_type=None):
     probe = extract_embedding_from_file_or_data(image_data)
     match = find_best_match(probe)
 
@@ -571,25 +765,29 @@ def authenticate_face(image_data, resolve_employee_fn):
     emp_desig = emp_info.designation or ""
 
     today_logs = get_employee_today_logs(matched_employee)
-    status = check_today_attendance_status(matched_employee, logs=today_logs)
-    auto_action = status.get("next_action") or "IN"
-    validation = validate_biometric_setting(emp_info, auto_action, today_logs=today_logs)
+    requested_action = (log_type or "").strip().upper()
+    target_action = requested_action if requested_action in ("IN", "OUT") else None
+    validation = validate_biometric_setting(
+        emp_info,
+        target_action,
+        punch_category=punch_category or None,
+        today_logs=today_logs,
+    )
+    resolved_action = validation.get("next_action") or target_action or "IN"
     if not validation.get("valid"):
         if validation.get("out_time_blocked"):
             return {
-                "ok": True,
+                "ok": False,
                 "matched": True,
-                "already_completed": True,
                 "out_time_blocked": True,
+                "employee": matched_employee,
+                "employee_name": emp_name,
                 "allowed_time": validation.get("allowed_time"),
                 "last_punch_time": validation.get("last_punch_time"),
                 "last_log_type": validation.get("last_log_type"),
-                "next_action": validation.get("next_action"),
-                "employee": matched_employee,
-                "employee_name": emp_name,
-                "department": emp_dept,
-                "designation": emp_desig,
+                "next_action": resolved_action,
                 "message": validation.get("message"),
+                "details": validation.get("details"),
             }
         return {
             "ok": False,
@@ -597,20 +795,18 @@ def authenticate_face(image_data, resolve_employee_fn):
             "validation_failed": True,
             "employee": matched_employee,
             "employee_name": emp_name,
-            "department": emp_dept,
-            "designation": emp_desig,
             "message": validation.get("message"),
+            "details": validation.get("details"),
         }
 
     return {
         "ok": True,
         "matched": True,
-        "already_completed": False,
         "employee": matched_employee,
         "employee_name": emp_name,
         "department": emp_dept,
         "designation": emp_desig,
         "similarity": round(match["similarity"], 4),
-        "auto_action": auto_action,
+        "auto_action": resolved_action,
         "punch_category": validation.get("punch_category"),
     }

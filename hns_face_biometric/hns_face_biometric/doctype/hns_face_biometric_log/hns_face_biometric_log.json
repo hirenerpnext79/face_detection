@@ -19,6 +19,7 @@
   "column_break_aqcf",
   "longitude",
   "latitude",
+  "battery_percentage",
   "section_break_irfi",
   "notes",
   "log"
@@ -101,6 +102,12 @@
    "fieldname": "latitude",
    "fieldtype": "Data",
    "label": "Latitude",
+   "read_only": 1
+  },
+  {
+   "fieldname": "battery_percentage",
+   "fieldtype": "Data",
+   "label": "Battery (%)",
    "read_only": 1
   },
   {

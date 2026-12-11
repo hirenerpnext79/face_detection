@@ -468,7 +468,7 @@ frappe.pages["hns-face-biometric-page"].on_page_load = function (wrapper) {
                 return;
             }
 
-            if (result.already_completed) {
+            if (result.already_completed || result.out_time_blocked) {
                 const msg = result.message || __("Already today IN and OUT log created");
                 const isOutBlocked = Boolean(result.out_time_blocked || msg.includes("allowed after"));
 

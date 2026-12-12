@@ -23,6 +23,11 @@ MATCH_THRESHOLD = 0.45
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 
 _face_app = None
+_profiles_cache = {
+    "signature": None,
+    "matrix": np.empty((0, 512), dtype=np.float32),
+    "employees": [],
+}
 
 
 def _get_face_app():
@@ -138,6 +143,14 @@ def extract_embedding_from_file_or_data(image_input):
 
 
 def _load_active_profiles():
+    signature = frappe.db.get_value(
+        "Hns Face Biometric Employee Profile",
+        {"active": 1, "is_enrolled": 1},
+        ["count(name)", "max(modified)"],
+    )
+    if signature == _profiles_cache["signature"] and _profiles_cache["signature"] is not None:
+        return _profiles_cache["matrix"], _profiles_cache["employees"]
+
     profiles = frappe.get_all(
         "Hns Face Biometric Employee Profile",
         filters={"active": 1, "is_enrolled": 1},
@@ -159,9 +172,11 @@ def _load_active_profiles():
         except Exception:
             continue
 
-    if valid_embeddings:
-        return np.vstack(valid_embeddings), valid_employees
-    return np.empty((0, 512), dtype=np.float32), []
+    matrix = np.vstack(valid_embeddings) if valid_embeddings else np.empty((0, 512), dtype=np.float32)
+    _profiles_cache["signature"] = signature
+    _profiles_cache["matrix"] = matrix
+    _profiles_cache["employees"] = valid_employees
+    return matrix, valid_employees
 
 
 def find_best_match(probe_embedding):
@@ -376,9 +391,117 @@ def _check_repeat_delay(window_logs, now_dt, repeat_delay, matched_window, setti
     }
 
 
+def _resolve_employee_setting(employee_doc):
+    emp_label = f"{employee_doc.employee_name} ({employee_doc.name})" if employee_doc.employee_name else employee_doc.name
+    missing_fields = [
+        label for label, val in (("Company", employee_doc.company), ("Branch", employee_doc.branch), ("Department", employee_doc.department))
+        if not val
+    ]
+    if missing_fields:
+        return None, None, None, {
+            "valid": False,
+            "message": f"Employee {emp_label} is missing {', '.join(missing_fields)}.",
+            "details": {
+                "rule": f"Employee record must have Company ({employee_doc.company or 'Missing'}), Branch ({employee_doc.branch or 'Missing'}), and Department ({employee_doc.department or 'Missing'})."
+            },
+        }
+
+    setting_name = frappe.db.get_value(
+        "Hns Face Biometric Setting",
+        {"company": employee_doc.company, "branch": employee_doc.branch, "department": employee_doc.department},
+        "name",
+    )
+    if not setting_name:
+        return None, None, None, {
+            "valid": False,
+            "message": f"No Hns Face Biometric Setting found for Company '{employee_doc.company}', Branch '{employee_doc.branch}', Department '{employee_doc.department}'.",
+            "details": {
+                "rule": f"Matched against Hns Face Biometric Setting where Company='{employee_doc.company}', Branch='{employee_doc.branch}', Department='{employee_doc.department}'."
+            },
+        }
+
+    emp_shift = employee_doc.default_shift
+    if not emp_shift:
+        return None, None, None, {
+            "valid": False,
+            "message": f"Employee {emp_label} has no default shift assigned.",
+            "details": {
+                "setting": setting_name,
+                "rule": "Employee record requires a Default Shift to resolve allowed punch windows.",
+            },
+        }
+
+    setting_doc = frappe.get_cached_doc("Hns Face Biometric Setting", setting_name)
+    shift_windows = _get_shift_windows(setting_doc, emp_shift)
+    if not shift_windows:
+        return None, None, None, {
+            "valid": False,
+            "message": f"Shift '{emp_shift}' is not configured in Hns Face Biometric Setting ({setting_name}).",
+            "details": {
+                "setting": setting_name,
+                "shift": emp_shift,
+                "rule": f"No rows with Shift Type='{emp_shift}' found in {setting_name}.",
+            },
+        }
+    return setting_name, emp_shift, shift_windows, None
+
+
+def _validate_matched_window(setting_name, emp_shift, matched_window, all_today_logs, now_dt, now_sec):
+    window_category = matched_window["punching_category"]
+    window_logs = _filter_logs_for_window(all_today_logs, matched_window)
+    last_cat_type = (window_logs[0].log_type or "").upper() if window_logs else ""
+    effective_action = "OUT" if last_cat_type == "IN" else "IN"
+
+    from_str = _format_sec_hhmm(matched_window["from_sec"])
+    to_str = _format_sec_hhmm(matched_window["to_sec"])
+    grace_str = _format_sec_hhmm((matched_window["to_sec"] + matched_window["extra_sec"]) % 86400)
+    in_core_window = _is_time_in_window(now_sec, matched_window["from_sec"], matched_window["to_sec"], extra_sec=0)
+
+    if effective_action == "IN" and not in_core_window:
+        now_str = format_time(now_dt, "hh:mm a")
+        rule_text = (
+            f"IN is allowed only between {from_str} and {to_str}. "
+            f"Current time {now_str} is in the OUT-only extension ({to_str} - {grace_str}) with no active {window_category} IN entry."
+        )
+        return {
+            "valid": False,
+            "message": f"{window_category} IN is only allowed between {from_str} and {to_str} (OUT allowed until {grace_str} after an IN punch).",
+            "details": _build_window_logic_details(
+                setting_name,
+                emp_shift,
+                "IN",
+                window_category,
+                now_dt,
+                matched_window=matched_window,
+                rule_text=rule_text,
+            ),
+        }
+
+    if effective_action == "OUT":
+        blocked = _check_repeat_delay(
+            window_logs,
+            now_dt,
+            matched_window["repeat_delay"],
+            matched_window,
+            setting_name=setting_name,
+            emp_shift=emp_shift,
+        )
+        if blocked:
+            return blocked
+
+    return {
+        "valid": True,
+        "punch_category": window_category or "Attendance",
+        "next_action": effective_action,
+        "shift_type": emp_shift,
+        "setting_name": setting_name,
+        "setting_applied": True,
+    }
+
+
 def validate_biometric_setting(employee_doc, next_action=None, punch_category=None, today_logs=None):
     try:
-        default_settings = frappe.get_single("Hns Face Biometric Default Setting")
+        default_settings = frappe.get_cached_doc("Hns Face Biometric Default Setting")
         is_setting_apply = frappe.utils.cint(default_settings.is_face_biometric_setting_apply)
         requested_action = (next_action or "").strip().upper()
         requested_category = (punch_category or "").strip()
@@ -402,73 +525,17 @@ def validate_biometric_setting(employee_doc, next_action=None, punch_category=No
                 "setting_applied": False,
             }
 
-        if not frappe.db.exists("DocType", "Hns Face Biometric Setting"):
-            resolved_action = requested_action if requested_action in ("IN", "OUT") else "IN"
-            return {"valid": True, "punch_category": requested_category or "Attendance", "next_action": resolved_action, "setting_applied": False}
-
-        emp_label = f"{employee_doc.employee_name} ({employee_doc.name})" if employee_doc.employee_name else employee_doc.name
-        company = employee_doc.company
-        branch = employee_doc.branch
-        department = employee_doc.department
-
-        missing_fields = [
-            label for label, val in (("Company", company), ("Branch", branch), ("Department", department))
-            if not val
-        ]
-        if missing_fields:
-            return {
-                "valid": False,
-                "message": f"Employee {emp_label} is missing {', '.join(missing_fields)}.",
-                "details": {
-                    "rule": f"Employee record must have Company ({company or 'Missing'}), Branch ({branch or 'Missing'}), and Department ({department or 'Missing'})."
-                },
-            }
-
-        setting_name = frappe.db.get_value(
-            "Hns Face Biometric Setting",
-            {"company": company, "branch": branch, "department": department},
-            "name",
-        )
-        if not setting_name:
-            return {
-                "valid": False,
-                "message": f"No Hns Face Biometric Setting found for Company '{company}', Branch '{branch}', Department '{department}'.",
-                "details": {
-                    "rule": f"Matched against Hns Face Biometric Setting where Company='{company}', Branch='{branch}', Department='{department}'."
-                },
-            }
-
-        emp_shift = employee_doc.default_shift
-        if not emp_shift:
-            return {
-                "valid": False,
-                "message": f"Employee {emp_label} has no default shift assigned.",
-                "details": {
-                    "setting": setting_name,
-                    "rule": "Employee record requires a Default Shift to resolve allowed punch windows.",
-                },
-            }
-
-        setting_doc = frappe.get_doc("Hns Face Biometric Setting", setting_name)
-        shift_windows = _get_shift_windows(setting_doc, emp_shift)
-        if not shift_windows:
-            return {
-                "valid": False,
-                "message": f"Shift '{emp_shift}' is not configured in Hns Face Biometric Setting ({setting_name}).",
-                "details": {
-                    "setting": setting_name,
-                    "shift": emp_shift,
-                    "rule": f"No rows with Shift Type='{emp_shift}' found in {setting_name}.",
-                },
-            }
+        setting_name, emp_shift, shift_windows, error_res = _resolve_employee_setting(employee_doc)
+        if error_res:
+            return error_res
 
         now_dt = now_datetime()
         now_sec = _time_to_seconds(now_dt.time())
-        now_str = format_time(now_dt, "hh:mm a")
         all_today_logs = today_logs if today_logs is not None else get_employee_today_logs(employee_doc.name)
-
         matched_window = _find_current_shift_window(shift_windows, now_sec, all_today_logs=all_today_logs)
+
         if not matched_window:
+            now_str = format_time(now_dt, "hh:mm a")
             return {
                 "valid": False,
                 "message": f"Punching at {now_str} is outside allowed time for shift '{emp_shift}'.",
@@ -483,55 +550,7 @@ def validate_biometric_setting(employee_doc, next_action=None, punch_category=No
                 ),
             }
 
-        window_category = matched_window["punching_category"]
-        window_logs = _filter_logs_for_window(all_today_logs, matched_window)
-        last_cat_type = (window_logs[0].log_type or "").upper() if window_logs else ""
-        effective_action = "OUT" if last_cat_type == "IN" else "IN"
-
-        from_str = _format_sec_hhmm(matched_window["from_sec"])
-        to_str = _format_sec_hhmm(matched_window["to_sec"])
-        grace_str = _format_sec_hhmm((matched_window["to_sec"] + matched_window["extra_sec"]) % 86400)
-        in_core_window = _is_time_in_window(now_sec, matched_window["from_sec"], matched_window["to_sec"], extra_sec=0)
-
-        if effective_action == "IN" and not in_core_window:
-            rule_text = (
-                f"IN is allowed only between {from_str} and {to_str}. "
-                f"Current time {now_str} is in the OUT-only extension ({to_str} - {grace_str}) with no active {window_category} IN entry."
-            )
-            return {
-                "valid": False,
-                "message": f"{window_category} IN is only allowed between {from_str} and {to_str} (OUT allowed until {grace_str} after an IN punch).",
-                "details": _build_window_logic_details(
-                    setting_name,
-                    emp_shift,
-                    "IN",
-                    window_category,
-                    now_dt,
-                    matched_window=matched_window,
-                    rule_text=rule_text,
-                ),
-            }
-
-        if effective_action == "OUT":
-            blocked = _check_repeat_delay(
-                window_logs,
-                now_dt,
-                matched_window["repeat_delay"],
-                matched_window,
-                setting_name=setting_name,
-                emp_shift=emp_shift,
-            )
-            if blocked:
-                return blocked
-
-        return {
-            "valid": True,
-            "punch_category": window_category or "Attendance",
-            "next_action": effective_action,
-            "shift_type": emp_shift,
-            "setting_name": setting_name,
-            "setting_applied": True,
-        }
+        return _validate_matched_window(setting_name, emp_shift, matched_window, all_today_logs, now_dt, now_sec)
     except Exception:
         frappe.log_error(frappe.get_traceback(), "Hns Face Biometric: validate_biometric_setting failed")
         return {
@@ -603,13 +622,22 @@ def fetch_formatted_address(latitude, longitude):
         lon_val = float(longitude)
     except (TypeError, ValueError):
         return None
+
+    cache_key = f"hns_face_biometric:addr:{round(lat_val, 5)}:{round(lon_val, 5)}"
+    cached_addr = frappe.cache.get_value(cache_key)
+    if cached_addr:
+        return cached_addr
+
     try:
         query = urllib.parse.urlencode({"lat": lat_val, "lon": lon_val, "format": "json"})
         url = f"https://nominatim.openstreetmap.org/reverse?{query}"
         req = urllib.request.Request(url, headers={"User-Agent": "hns_face_biometric/1.0"})
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        return _format_nominatim_address(data)
+        formatted = _format_nominatim_address(data)
+        if formatted:
+            frappe.cache.set_value(cache_key, formatted, expires_in_sec=86400)
+        return formatted
     except Exception:
         frappe.log_error(frappe.get_traceback(), "Hns Face Biometric: reverse geocode failed")
         return None
@@ -638,7 +666,7 @@ def record_attendance_log(employee, log_type, similarity=None, punch_category=No
         if not employee_name:
             employee_name = frappe.db.get_value("Employee", employee, "employee_name") or employee
         if not punch_category:
-            default_settings = frappe.get_single("Hns Face Biometric Default Setting")
+            default_settings = frappe.get_cached_doc("Hns Face Biometric Default Setting")
             punch_category = default_settings.punching_category or "Attendance"
 
         log_data = attach_device_telemetry(

@@ -1,15 +1,12 @@
-import json
 import re
 
 import frappe
 from frappe.utils import now_datetime, today
 
 from hns_face_biometric.face_auth import (
+    attach_device_telemetry,
     authenticate_face,
-    check_today_attendance_status,
     enroll_employee_face,
-    extract_battery_percentage,
-    extract_coordinates,
     record_attendance_log,
     validate_biometric_setting,
     warmup_face_model,
@@ -42,6 +39,15 @@ def _error_response(message="", details=None, extra=None):
     if extra:
         res.update(extra)
     return res
+
+
+def _get_active_employee(employee, missing_msg, inactive_msg):
+    emp_info = get_employee_details(employee) if employee else None
+    if not emp_info:
+        frappe.throw(missing_msg)
+    if emp_info.status != "Active":
+        frappe.throw(inactive_msg)
+    return emp_info
 
 
 @frappe.whitelist(allow_guest=True)
@@ -79,13 +85,11 @@ def warmup_model():
 @frappe.whitelist(allow_guest=True)
 def enroll_face(employee, image_data, re_enroll=0):
     try:
-        if not employee:
-            frappe.throw("A valid Employee ID is required.")
-        emp_info = get_employee_details(employee)
-        if not emp_info:
-            frappe.throw("A valid Employee ID is required.")
-        if emp_info.status != "Active":
-            frappe.throw("Only active employees can be enrolled.")
+        emp_info = _get_active_employee(
+            employee,
+            "A valid Employee ID is required.",
+            "Only active employees can be enrolled.",
+        )
         return enroll_employee_face(emp_info, image_data, re_enroll=re_enroll)
     except frappe.ValidationError as e:
         frappe.clear_messages()
@@ -125,13 +129,11 @@ def confirm_attendance():
         requested_log_type = raw_log_type if raw_log_type in ("IN", "OUT") else None
 
         eff_similarity = float(similarity) if similarity not in (None, "") else None
-        if not employee:
-            frappe.throw("Valid employee record is required.")
-        emp_info = get_employee_details(employee)
-        if not emp_info:
-            frappe.throw("Valid employee record is required.")
-        if emp_info.status != "Active":
-            frappe.throw("Only active employees can check in/out.")
+        emp_info = _get_active_employee(
+            employee,
+            "Valid employee record is required.",
+            "Only active employees can check in/out.",
+        )
 
         default_settings = frappe.get_single("Hns Face Biometric Default Setting")
         if frappe.utils.cint(default_settings.required_notes) and not notes:
@@ -159,7 +161,6 @@ def confirm_attendance():
             log=data.get("log"),
             designation=emp_info.designation,
             department=emp_info.department,
-            resolve_employee_fn=get_employee_details,
             battery_percentage=data.get("battery_percentage"),
         )
 
@@ -193,32 +194,24 @@ def record_rejected_punch():
         emp_info = get_employee_details(employee) if employee else None
         employee_name = (emp_info.employee_name or emp_info.name) if emp_info else "Unidentified Person"
 
-        activity_dict, eff_latitude, eff_longitude = extract_coordinates(
-            data.get("log"),
-            data.get("latitude"),
-            data.get("longitude"),
+        log_data = attach_device_telemetry(
+            {
+                "doctype": "Hns Face Biometric Log",
+                "employee": emp_info.name if emp_info else None,
+                "employee_name": employee_name,
+                "department": emp_info.department if emp_info else None,
+                "designation": emp_info.designation if emp_info else None,
+                "log_type": final_log_type,
+                "action": "Reject",
+                "punch_category": data.get("punch_category") or "Attendance",
+                "time": now_datetime(),
+                "notes": data.get("reason") or "",
+            },
+            log_input=data.get("log"),
+            latitude=data.get("latitude"),
+            longitude=data.get("longitude"),
+            battery_percentage=data.get("battery_percentage"),
         )
-        eff_battery = extract_battery_percentage(activity_dict, data.get("battery_percentage"))
-
-        log_data = {
-            "doctype": "Hns Face Biometric Log",
-            "employee": emp_info.name if emp_info else None,
-            "employee_name": employee_name,
-            "department": emp_info.department if emp_info else None,
-            "designation": emp_info.designation if emp_info else None,
-            "log_type": final_log_type,
-            "action": "Reject",
-            "punch_category": data.get("punch_category") or "Attendance",
-            "time": now_datetime(),
-            "notes": data.get("reason") or "",
-            "log": json.dumps(activity_dict, indent=2),
-        }
-        if eff_longitude:
-            log_data["longitude"] = eff_longitude
-        if eff_latitude:
-            log_data["latitude"] = eff_latitude
-        if eff_battery:
-            log_data["battery_percentage"] = eff_battery
 
         log_doc = frappe.get_doc(log_data)
         log_doc.insert(ignore_permissions=True)
@@ -231,37 +224,6 @@ def record_rejected_punch():
     except Exception as e:
         frappe.log_error(frappe.get_traceback(), "Hns Face Biometric: record_rejected_punch failed")
         return _error_response(f"Failed to record rejection log: {_get_clean_error_message(e)}")
-
-
-@frappe.whitelist(allow_guest=True)
-def get_today_attendance(employee=None):
-    try:
-        if not employee:
-            curr = get_employee_details(current_user=1)
-            employee = curr.name if curr else None
-        filters = {"action": ["!=", "Reject"], "time": [">=", f"{today()} 00:00:00"]}
-        if employee:
-            filters["employee"] = employee
-
-        logs = frappe.get_all(
-            "Hns Face Biometric Log",
-            filters=filters,
-            fields=["name", "employee", "employee_name", "log_type", "time"],
-            order_by="time asc",
-            limit_page_length=50,
-        )
-
-        status = check_today_attendance_status(employee, logs=logs) if employee else {}
-        return {
-            "ok": True,
-            "employee": employee,
-            "logs": logs,
-            "next_action": status.get("next_action") if employee else ("OUT" if logs and logs[-1].log_type == "IN" else "IN"),
-            "count": len(logs),
-        }
-    except Exception:
-        frappe.log_error(frappe.get_traceback(), "Hns Face Biometric: get_today_attendance failed")
-        raise
 
 
 @frappe.whitelist(allow_guest=True)
@@ -301,30 +263,20 @@ def get_face_profile_status(employee=None):
         raise
 
 
-def _serialize_kiosk_settings(default_settings, mode="", punch_category=""):
-    return {
-        "is_face_biometric_setting_apply": frappe.utils.cint(default_settings.is_face_biometric_setting_apply),
-        "auto_detect": frappe.utils.cint(default_settings.auto_detect),
-        "manual_mode": frappe.utils.cint(default_settings.manual_mode),
-        "auto_confirm": frappe.utils.cint(default_settings.auto_confirm),
-        "required_notes": frappe.utils.cint(default_settings.required_notes),
-        "mode": mode or default_settings.mode or "IN",
-        "punch_category": punch_category or default_settings.punching_category or "Attendance",
-        "refresh_log_seconds": frappe.utils.cint(default_settings.refresh_log_seconds),
-    }
-
-
 @frappe.whitelist(allow_guest=True)
 def get_kiosk_settings():
     try:
         default_settings = frappe.get_single("Hns Face Biometric Default Setting")
-        mode = default_settings.mode or ""
-        punch_category = default_settings.punching_category or ""
-        if (not mode or not punch_category) and frappe.db.exists("DocType", "Hns Face Biometric Gate Punching"):
-            gate_settings = frappe.get_single("Hns Face Biometric Gate Punching")
-            mode = mode or gate_settings.mode or ""
-            punch_category = punch_category or gate_settings.punch_category or ""
-        return _serialize_kiosk_settings(default_settings, mode=mode, punch_category=punch_category)
+        return {
+            "is_face_biometric_setting_apply": frappe.utils.cint(default_settings.is_face_biometric_setting_apply),
+            "auto_detect": frappe.utils.cint(default_settings.auto_detect),
+            "manual_mode": frappe.utils.cint(default_settings.manual_mode),
+            "auto_confirm": frappe.utils.cint(default_settings.auto_confirm),
+            "required_notes": frappe.utils.cint(default_settings.required_notes),
+            "mode": default_settings.mode or "IN",
+            "punch_category": default_settings.punching_category or "Attendance",
+            "refresh_log_seconds": frappe.utils.cint(default_settings.refresh_log_seconds),
+        }
     except Exception:
         frappe.log_error(frappe.get_traceback(), "Hns Face Biometric: get_kiosk_settings failed")
         return {
@@ -339,64 +291,6 @@ def get_kiosk_settings():
         }
 
 
-@frappe.whitelist(allow_guest=True)
-def update_kiosk_settings(
-    is_face_biometric_setting_apply=None,
-    auto_detect=None,
-    manual_mode=None,
-    auto_confirm=None,
-    required_notes=None,
-    mode=None,
-    punch_category=None,
-    refresh_log_seconds=None,
-):
-    try:
-        default_settings = frappe.get_single("Hns Face Biometric Default Setting")
-        if is_face_biometric_setting_apply is not None:
-            default_settings.is_face_biometric_setting_apply = frappe.utils.cint(is_face_biometric_setting_apply)
-        if auto_detect is not None:
-            default_settings.auto_detect = frappe.utils.cint(auto_detect)
-        if manual_mode is not None:
-            default_settings.manual_mode = frappe.utils.cint(manual_mode)
-        if auto_confirm is not None:
-            default_settings.auto_confirm = frappe.utils.cint(auto_confirm)
-        if required_notes is not None:
-            default_settings.required_notes = frappe.utils.cint(required_notes)
-        if mode is not None:
-            default_settings.mode = mode
-        if punch_category is not None:
-            default_settings.punching_category = punch_category
-        if refresh_log_seconds is not None:
-            default_settings.refresh_log_seconds = max(0, frappe.utils.cint(refresh_log_seconds))
-        default_settings.save(ignore_permissions=True)
-
-        frappe.db.commit()
-        return _success_response("Settings updated.", _serialize_kiosk_settings(default_settings))
-    except Exception:
-        frappe.log_error(frappe.get_traceback(), "Hns Face Biometric: update_kiosk_settings failed")
-        raise
-
-
-@frappe.whitelist(allow_guest=True)
-def get_hns_face_biometric_logs(log_date=None, limit=50, employee=None):
-    return _get_face_logs(log_date, limit, employee=employee)
-
-
-@frappe.whitelist(allow_guest=True)
-def get_face_biometric_logs(log_date=None, limit=50, employee=None):
-    return _get_face_logs(log_date, limit, employee=employee)
-
-
-@frappe.whitelist(allow_guest=True)
-def get_hns_face_detection_logs(log_date=None, limit=50, employee=None):
-    return _get_face_logs(log_date, limit, employee=employee)
-
-
-@frappe.whitelist(allow_guest=True)
-def get_face_detection_logs(log_date=None, limit=50, employee=None):
-    return _get_face_logs(log_date, limit, employee=employee)
-
-
 def _resolve_missing_employee_names(logs):
     missing_ids = list({row.employee for row in logs if row.employee and not row.employee_name})
     if not missing_ids:
@@ -409,7 +303,8 @@ def _resolve_missing_employee_names(logs):
     return {row.name: row.employee_name for row in rows if row.employee_name}
 
 
-def _get_face_logs(log_date=None, limit=50, employee=None):
+@frappe.whitelist(allow_guest=True)
+def get_hns_face_biometric_logs(log_date=None, limit=50, employee=None):
     try:
         target_date = log_date or today()
         filters = {"time": ["between", [f"{target_date} 00:00:00", f"{target_date} 23:59:59"]]}
@@ -459,5 +354,5 @@ def _get_clean_error_message(e):
             return match.group(0)
         return "Document has been modified after you opened it. Please refresh to get the latest document."
     if "PermissionError" in repr(e) or "Does not have permission" in error_msg:
-        return "Permission Denied: You do not have access to this document or printer."
+        return "Permission Denied: You do not have access to this document."
     return error_msg

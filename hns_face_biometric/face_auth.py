@@ -4,6 +4,8 @@ import binascii
 import json
 import math
 import re
+import urllib.parse
+import urllib.request
 import warnings
 
 try:
@@ -195,24 +197,12 @@ def get_employee_today_logs(employee, punch_category=None):
         }
         if punch_category:
             filters["punch_category"] = punch_category
-        logs = frappe.db.get_all(
+        return frappe.db.get_all(
             "Hns Face Biometric Log",
             filters=filters,
             fields=["name", "log_type", "time", "punch_category"],
-            order_by="time asc, creation asc",
-        )
-
-        if not logs and not punch_category and frappe.db.exists("DocType", "Employee Checkin"):
-            logs = frappe.db.get_all(
-                "Employee Checkin",
-                filters={
-                    "employee": employee,
-                    "time": [">=", f"{today_date} 00:00:00"],
-                },
-                fields=["name", "log_type", "time"],
-                order_by="time asc, creation asc",
-            )
-        return logs or []
+            order_by="time desc, creation desc",
+        ) or []
     except Exception:
         frappe.log_error(frappe.get_traceback(), "Hns Face Biometric: get_employee_today_logs error")
         return []
@@ -242,28 +232,6 @@ def _filter_logs_for_window(logs, matched_window):
         ):
             scoped.append(row)
     return scoped
-
-
-def check_today_attendance_status(employee, logs=None, punch_category=None):
-    try:
-        today_logs = logs if logs is not None else get_employee_today_logs(employee, punch_category=punch_category)
-        scoped_logs = _filter_logs_by_category(today_logs, punch_category=punch_category)
-        last_log_type = scoped_logs[-1].log_type if scoped_logs else None
-        next_action = "OUT" if last_log_type == "IN" else "IN"
-        return {
-            "completed": False,
-            "next_action": next_action,
-            "message": None,
-            "logs_count": len(scoped_logs),
-        }
-    except Exception:
-        frappe.log_error(frappe.get_traceback(), "Hns Face Biometric: check_today_attendance_status error")
-        return {
-            "completed": False,
-            "next_action": "IN",
-            "message": None,
-            "logs_count": 0,
-        }
 
 
 def _time_to_seconds(time_val):
@@ -328,7 +296,7 @@ def _find_current_shift_window(windows, now_sec, all_today_logs=None):
 
     def _priority(item):
         cat_logs = _filter_logs_for_window(all_today_logs, item)
-        has_open_in = bool(cat_logs and (cat_logs[-1].log_type or "").upper() == "IN")
+        has_open_in = bool(cat_logs and (cat_logs[0].log_type or "").upper() == "IN")
         in_core_range = _is_time_in_window(now_sec, item["from_sec"], item["to_sec"], extra_sec=0)
         return (
             0 if has_open_in else 1,
@@ -382,38 +350,34 @@ def _build_window_logic_details(setting_name, emp_shift, effective_action, punch
     return details
 
 
-def _check_repeat_delay(category_logs, now_dt, repeat_delay, next_action, matched_window, setting_name="", emp_shift=""):
-    if repeat_delay <= 0 or not category_logs:
+def _check_repeat_delay(window_logs, now_dt, repeat_delay, matched_window, setting_name="", emp_shift=""):
+    if repeat_delay <= 0 or not window_logs:
         return None
-    last_log = category_logs[-1]
+    last_log = window_logs[0]
     last_log_dt = get_datetime(last_log.time)
     allowed_after = last_log_dt + timedelta(minutes=repeat_delay)
     if now_dt >= allowed_after:
         return None
     allowed_str = format_time(allowed_after, "hh:mm:ss a")
     last_str = format_time(last_log_dt, "hh:mm a")
-    last_type = last_log.log_type or "IN"
     category = matched_window["punching_category"]
-    if next_action == "OUT":
-        msg = f"{category} IN recorded at {last_str}. OUT allowed after {allowed_str}."
-    else:
-        msg = f"Last {category} {last_type} recorded at {last_str}. Next {next_action} allowed after {allowed_str}."
+    msg = f"{category} IN recorded at {last_str}. OUT allowed after {allowed_str}."
     rule_text = (
         f"Current range {category} ({_format_sec_hhmm(matched_window['from_sec'])} - {_format_sec_hhmm(matched_window['to_sec'])}) "
-        f"requires {int(repeat_delay)}m repeat delay after {last_type} at {last_str} (allowed at {allowed_str})."
+        f"requires {int(repeat_delay)}m repeat delay after IN at {last_str} (OUT allowed at {allowed_str})."
     )
     return {
         "valid": False,
         "out_time_blocked": True,
         "allowed_time": allowed_str,
         "last_punch_time": last_str,
-        "last_log_type": last_type,
-        "next_action": next_action,
+        "last_log_type": "IN",
+        "next_action": "OUT",
         "message": msg,
         "details": _build_window_logic_details(
             setting_name,
             emp_shift,
-            next_action,
+            "OUT",
             category,
             now_dt,
             matched_window=matched_window,
@@ -430,8 +394,17 @@ def validate_biometric_setting(employee_doc, next_action=None, punch_category=No
         requested_category = (punch_category or "").strip()
 
         if not is_setting_apply:
-            resolved_action = requested_action if requested_action in ("IN", "OUT") else (default_settings.mode or "IN").upper()
             resolved_category = requested_category or default_settings.punching_category or "Attendance"
+            if requested_action in ("IN", "OUT"):
+                resolved_action = requested_action
+            else:
+                logs_pool = today_logs if today_logs is not None else get_employee_today_logs(employee_doc.name, punch_category=resolved_category)
+                scoped_logs = _filter_logs_by_category(logs_pool, resolved_category)
+                if scoped_logs:
+                    last_type = (scoped_logs[0].log_type or "").upper()
+                    resolved_action = "OUT" if last_type == "IN" else "IN"
+                else:
+                    resolved_action = (default_settings.mode or "IN").upper()
             return {
                 "valid": True,
                 "punch_category": resolved_category,
@@ -522,7 +495,7 @@ def validate_biometric_setting(employee_doc, next_action=None, punch_category=No
 
         window_category = matched_window["punching_category"]
         window_logs = _filter_logs_for_window(all_today_logs, matched_window)
-        last_cat_type = (window_logs[-1].log_type or "").upper() if window_logs else ""
+        last_cat_type = (window_logs[0].log_type or "").upper() if window_logs else ""
         effective_action = "OUT" if last_cat_type == "IN" else "IN"
 
         from_str = _format_sec_hhmm(matched_window["from_sec"])
@@ -549,17 +522,17 @@ def validate_biometric_setting(employee_doc, next_action=None, punch_category=No
                 ),
             }
 
-        blocked = _check_repeat_delay(
-            window_logs,
-            now_dt,
-            matched_window["repeat_delay"],
-            effective_action,
-            matched_window,
-            setting_name=setting_name,
-            emp_shift=emp_shift,
-        )
-        if blocked:
-            return blocked
+        if effective_action == "OUT":
+            blocked = _check_repeat_delay(
+                window_logs,
+                now_dt,
+                matched_window["repeat_delay"],
+                matched_window,
+                setting_name=setting_name,
+                emp_shift=emp_shift,
+            )
+            if blocked:
+                return blocked
 
         return {
             "valid": True,
@@ -612,42 +585,91 @@ def extract_battery_percentage(log_input, battery_percentage=None):
     return text or None
 
 
-def record_attendance_log(employee, log_type, similarity=None, punch_category=None, employee_name=None, notes=None, longitude=None, latitude=None, log=None, designation=None, department=None, resolve_employee_fn=None, battery_percentage=None):
+def _format_nominatim_address(data):
+    if not isinstance(data, dict):
+        return None
+    lines = []
+    addr = data.get("address")
+    if isinstance(addr, dict):
+        for key, val in addr.items():
+            if not val:
+                continue
+            key_str = str(key)
+            if key_str == "country_code" or key_str.startswith("ISO3166"):
+                continue
+            label = key_str.replace("_", " ").title()
+            lines.append(f"{label}: {val}")
+    display_name = data.get("display_name")
+    if display_name:
+        lines.append(f"Full Address: {display_name}")
+    return "\n".join(lines) or None
+
+
+def fetch_formatted_address(latitude, longitude):
+    if latitude in (None, "") or longitude in (None, ""):
+        return None
+    try:
+        lat_val = float(latitude)
+        lon_val = float(longitude)
+    except (TypeError, ValueError):
+        return None
+    try:
+        query = urllib.parse.urlencode({"lat": lat_val, "lon": lon_val, "format": "json"})
+        url = f"https://nominatim.openstreetmap.org/reverse?{query}"
+        req = urllib.request.Request(url, headers={"User-Agent": "hns_face_biometric/1.0"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return _format_nominatim_address(data)
+    except Exception:
+        frappe.log_error(frappe.get_traceback(), "Hns Face Biometric: reverse geocode failed")
+        return None
+
+
+def attach_device_telemetry(log_data, log_input=None, latitude=None, longitude=None, battery_percentage=None):
+    activity_dict, eff_latitude, eff_longitude = extract_coordinates(log_input, latitude, longitude)
+    eff_battery = extract_battery_percentage(activity_dict, battery_percentage)
+    log_data["log"] = json.dumps(activity_dict, indent=2)
+    if eff_longitude:
+        log_data["longitude"] = eff_longitude
+    if eff_latitude:
+        log_data["latitude"] = eff_latitude
+    if eff_latitude and eff_longitude:
+        formatted_address = fetch_formatted_address(eff_latitude, eff_longitude)
+        if formatted_address:
+            log_data["address"] = formatted_address
+    if eff_battery:
+        log_data["battery_percentage"] = eff_battery
+    return log_data
+
+
+def record_attendance_log(employee, log_type, similarity=None, punch_category=None, employee_name=None, notes=None, longitude=None, latitude=None, log=None, designation=None, department=None, battery_percentage=None):
     try:
         checkin_time = now_datetime()
-        if not employee_name and resolve_employee_fn:
-            emp_info = resolve_employee_fn(employee)
-            employee_name = emp_info["employee_name"] if emp_info else employee
+        if not employee_name:
+            employee_name = frappe.db.get_value("Employee", employee, "employee_name") or employee
         if not punch_category:
             default_settings = frappe.get_single("Hns Face Biometric Default Setting")
-            punch_category = default_settings.punching_category if default_settings and default_settings.punching_category else None
-        if not punch_category:
-            gate_settings = frappe.get_single("Hns Face Biometric Gate Punching")
-            punch_category = gate_settings.punch_category if gate_settings and gate_settings.punch_category else "Attendance"
+            punch_category = default_settings.punching_category or "Attendance"
 
-        activity_dict, eff_latitude, eff_longitude = extract_coordinates(log, latitude, longitude)
-        eff_battery = extract_battery_percentage(activity_dict, battery_percentage)
-
-        log_data = {
-            "doctype": "Hns Face Biometric Log",
-            "employee": employee,
-            "employee_name": employee_name or employee,
-            "department": department,
-            "designation": designation,
-            "log_type": log_type,
-            "action": "Confirm",
-            "punch_category": punch_category,
-            "time": checkin_time,
-            "similarity_score": similarity,
-            "notes": notes or "",
-            "log": json.dumps(activity_dict, indent=2),
-        }
-        if eff_longitude:
-            log_data["longitude"] = eff_longitude
-        if eff_latitude:
-            log_data["latitude"] = eff_latitude
-        if eff_battery:
-            log_data["battery_percentage"] = eff_battery
+        log_data = attach_device_telemetry(
+            {
+                "doctype": "Hns Face Biometric Log",
+                "employee": employee,
+                "employee_name": employee_name or employee,
+                "department": department,
+                "designation": designation,
+                "log_type": log_type,
+                "action": "Confirm",
+                "punch_category": punch_category,
+                "time": checkin_time,
+                "similarity_score": similarity,
+                "notes": notes or "",
+            },
+            log_input=log,
+            latitude=latitude,
+            longitude=longitude,
+            battery_percentage=battery_percentage,
+        )
 
         log_doc = frappe.get_doc(log_data)
         log_doc.insert(ignore_permissions=True)

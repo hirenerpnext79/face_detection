@@ -1,7 +1,7 @@
 {
  "actions": [],
  "autoname": "naming_series:",
- "creation": "2026-12-10 15:57:55.071186",
+ "creation": "2026-12-11 18:48:14.675949",
  "doctype": "DocType",
  "engine": "InnoDB",
  "field_order": [
@@ -21,6 +21,7 @@
   "latitude",
   "battery_percentage",
   "section_break_irfi",
+  "address",
   "notes",
   "log"
  ],
@@ -46,7 +47,6 @@
   {
    "fieldname": "employee_name",
    "fieldtype": "Data",
-   "in_list_view": 1,
    "label": "Employee Name",
    "read_only": 1
   },
@@ -71,8 +71,6 @@
   {
    "fieldname": "time",
    "fieldtype": "Datetime",
-   "in_list_view": 1,
-   "in_standard_filter": 1,
    "label": "Time",
    "read_only": 1
   },
@@ -115,6 +113,12 @@
    "fieldtype": "Section Break"
   },
   {
+   "fieldname": "address",
+   "fieldtype": "Small Text",
+   "label": "Address",
+   "read_only": 1
+  },
+  {
    "fieldname": "log",
    "fieldtype": "Code",
    "label": "Log",
@@ -140,7 +144,6 @@
   {
    "fieldname": "department",
    "fieldtype": "Link",
-   "in_list_view": 1,
    "label": "Department",
    "options": "Department",
    "read_only": 1
@@ -148,14 +151,13 @@
   {
    "fieldname": "designation",
    "fieldtype": "Link",
-   "in_list_view": 1,
    "label": "Designation",
    "options": "Designation",
    "read_only": 1
   }
  ],
  "links": [],
- "modified": "2026-12-10 16:09:37.035611",
+ "modified": "2026-12-11 18:53:02.379037",
  "modified_by": "Administrator",
  "module": "Hns Face Biometric",
  "name": "Hns Face Biometric Log",

@@ -318,14 +318,6 @@ def _format_sec_hhmm(sec):
     return f"{hours12:02d}:{minutes:02d} {ampm}"
 
 
-def _format_window_line(item):
-    line = f"{item['punching_category']}: {_format_sec_hhmm(item['from_sec'])} - {_format_sec_hhmm(item['to_sec'])}"
-    if item["repeat_delay"] > 0:
-        grace_end = _format_sec_hhmm((item["to_sec"] + item["extra_sec"]) % 86400)
-        line += f" (OUT allowed until {grace_end}, +{int(item['repeat_delay'])}m delay)"
-    return line
-
-
 def _build_window_logic_details(setting_name, emp_shift, effective_action, punch_category, now_dt, matched_window=None, rule_text=None):
     details = {
         "setting": setting_name,
@@ -334,8 +326,6 @@ def _build_window_logic_details(setting_name, emp_shift, effective_action, punch
         "category": (matched_window["punching_category"] if matched_window else punch_category) or "Any configured category",
         "current_time": format_time(now_dt, "hh:mm a"),
     }
-    if matched_window:
-        details["windows"] = [_format_window_line(matched_window)]
     if rule_text:
         details["rule"] = rule_text
     elif matched_window:
@@ -358,7 +348,7 @@ def _check_repeat_delay(window_logs, now_dt, repeat_delay, matched_window, setti
     allowed_after = last_log_dt + timedelta(minutes=repeat_delay)
     if now_dt >= allowed_after:
         return None
-    allowed_str = format_time(allowed_after, "hh:mm:ss a")
+    allowed_str = format_time(allowed_after, "hh:mm a")
     last_str = format_time(last_log_dt, "hh:mm a")
     category = matched_window["punching_category"]
     msg = f"{category} IN recorded at {last_str}. OUT allowed after {allowed_str}."

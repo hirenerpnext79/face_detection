@@ -4,8 +4,7 @@ import binascii
 import json
 import math
 import re
-import urllib.parse
-import urllib.request
+import requests
 import warnings
 
 try:
@@ -19,7 +18,7 @@ from frappe.utils import format_time, get_datetime, now_datetime, to_timedelta, 
 warnings.filterwarnings("ignore", category=FutureWarning, message=r".*estimate.*")
 warnings.filterwarnings("ignore", category=FutureWarning, module=r".*insightface.*")
 
-MATCH_THRESHOLD = 0.45
+MATCH_THRESHOLD = 0.6
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 
 _face_app = None
@@ -179,6 +178,17 @@ def _load_active_profiles():
     return matrix, valid_employees
 
 
+def _get_similarity_threshold():
+    try:
+        settings = frappe.get_cached_doc("Hns Face Biometric Default Setting")
+        score = float(settings.similarity_score or 0)
+        if 0 < score <= 1:
+            return score
+    except Exception:
+        pass
+    return MATCH_THRESHOLD
+
+
 def find_best_match(probe_embedding):
     try:
         matrix, employees = _load_active_profiles()
@@ -193,8 +203,9 @@ def find_best_match(probe_embedding):
         scores = np.dot(matrix, normed_probe)
         best_idx = int(np.argmax(scores))
         best_score = float(scores[best_idx])
+        threshold = _get_similarity_threshold()
 
-        if best_score >= MATCH_THRESHOLD:
+        if best_score >= threshold:
             return {"employee": employees[best_idx], "similarity": best_score}
         return None
     except Exception:
@@ -629,11 +640,18 @@ def fetch_formatted_address(latitude, longitude):
         return cached_addr
 
     try:
-        query = urllib.parse.urlencode({"lat": lat_val, "lon": lon_val, "format": "json"})
-        url = f"https://nominatim.openstreetmap.org/reverse?{query}"
-        req = urllib.request.Request(url, headers={"User-Agent": "hns_face_biometric/1.0"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        url = "https://nominatim.openstreetmap.org/reverse"
+        params = {
+            "format": "json",
+            "lat": lat_val,
+            "lon": lon_val,
+            "zoom": 18,
+            "addressdetails": 1,
+        }
+        headers = {"User-Agent": "HNS Support App/1.0"}
+        response = requests.get(url, params=params, headers=headers, timeout=5)
+        response.raise_for_status()
+        data = response.json()
         formatted = _format_nominatim_address(data)
         if formatted:
             frappe.cache.set_value(cache_key, formatted, expires_in_sec=86400)
@@ -788,6 +806,7 @@ def authenticate_face(image_data, resolve_employee_fn, punch_category=None, log_
         return {
             "ok": False,
             "matched": False,
+            "face_detected": True,
             "message": "No enrolled employee matched confidently. Please adjust lighting or verify enrollment.",
         }
 
@@ -797,6 +816,7 @@ def authenticate_face(image_data, resolve_employee_fn, punch_category=None, log_
         return {
             "ok": False,
             "matched": False,
+            "face_detected": True,
             "message": "The matched employee is not active.",
         }
 

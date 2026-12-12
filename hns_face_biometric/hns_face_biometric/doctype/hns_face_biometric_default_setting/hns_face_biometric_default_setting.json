@@ -7,6 +7,7 @@
   "mode",
   "punching_category",
   "refresh_log_seconds",
+  "similarity_score",
   "column_break_tnwp",
   "is_face_biometric_setting_apply",
   "auto_detect",
@@ -59,6 +60,14 @@
    "non_negative": 1
   },
   {
+   "default": "0.6",
+   "description": "Minimum cosine similarity score (0.10 to 1.00) required before validating employee punch.",
+   "fieldname": "similarity_score",
+   "fieldtype": "Float",
+   "label": "Similarity Score",
+   "precision": "2"
+  },
+  {
    "fieldname": "column_break_tnwp",
    "fieldtype": "Column Break"
   },
@@ -79,7 +88,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-11 18:48:00.000000",
+ "modified": "2026-12-12 11:32:00.000000",
  "modified_by": "Administrator",
  "module": "Hns Face Biometric",
  "name": "Hns Face Biometric Default Setting",

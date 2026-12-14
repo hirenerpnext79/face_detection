@@ -22,11 +22,6 @@ MATCH_THRESHOLD = 0.6
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 
 _face_app = None
-_profiles_cache = {
-    "signature": None,
-    "matrix": np.empty((0, 512), dtype=np.float32),
-    "employees": [],
-}
 
 
 def _get_face_app():
@@ -142,14 +137,6 @@ def extract_embedding_from_file_or_data(image_input):
 
 
 def _load_active_profiles():
-    signature = frappe.db.get_value(
-        "Hns Face Biometric Employee Profile",
-        {"active": 1, "is_enrolled": 1},
-        ["count(name)", "max(modified)"],
-    )
-    if signature == _profiles_cache["signature"] and _profiles_cache["signature"] is not None:
-        return _profiles_cache["matrix"], _profiles_cache["employees"]
-
     profiles = frappe.get_all(
         "Hns Face Biometric Employee Profile",
         filters={"active": 1, "is_enrolled": 1},
@@ -172,9 +159,6 @@ def _load_active_profiles():
             continue
 
     matrix = np.vstack(valid_embeddings) if valid_embeddings else np.empty((0, 512), dtype=np.float32)
-    _profiles_cache["signature"] = signature
-    _profiles_cache["matrix"] = matrix
-    _profiles_cache["employees"] = valid_employees
     return matrix, valid_employees
 
 
@@ -519,8 +503,8 @@ def validate_biometric_setting(employee_doc, next_action=None, punch_category=No
 
         if not is_setting_apply:
             resolved_category = requested_category or default_settings.punching_category or "Attendance"
-            if requested_action in ("IN", "OUT"):
-                resolved_action = requested_action
+            if frappe.utils.cint(default_settings.manual_mode):
+                resolved_action = requested_action if requested_action in ("IN", "OUT") else (default_settings.mode or "IN").upper()
             else:
                 logs_pool = today_logs if today_logs is not None else get_employee_today_logs(employee_doc.name, punch_category=resolved_category)
                 scoped_logs = _filter_logs_by_category(logs_pool, resolved_category)
@@ -661,10 +645,49 @@ def fetch_formatted_address(latitude, longitude):
         return None
 
 
-def attach_device_telemetry(log_data, log_input=None, latitude=None, longitude=None, battery_percentage=None):
+def extract_ip_address(log_input=None, ip_address=None):
+    if ip_address not in (None, ""):
+        text = str(ip_address).strip()
+        if text:
+            return text
+
+    request_ip = None
+    try:
+        request_ip = frappe.local.request_ip
+    except Exception:
+        request_ip = None
+
+    if not request_ip:
+        try:
+            forwarded = frappe.get_request_header("X-Forwarded-For")
+            if forwarded:
+                request_ip = forwarded.split(",")[0].strip()
+            elif getattr(frappe, "request", None):
+                request_ip = frappe.request.remote_addr
+        except Exception:
+            request_ip = None
+
+    if request_ip and str(request_ip).strip() not in ("127.0.0.1", "::1"):
+        return str(request_ip).strip()
+
+    activity_dict = log_input if isinstance(log_input, dict) else parse_activity_log(log_input)
+    loc = activity_dict.get("location") if isinstance(activity_dict.get("location"), dict) else {}
+    client_ip = activity_dict.get("ip_address") or activity_dict.get("ip") or loc.get("ip")
+    if client_ip not in (None, ""):
+        text = str(client_ip).strip()
+        if text:
+            return text
+
+    return str(request_ip).strip() if request_ip else None
+
+
+def attach_device_telemetry(log_data, log_input=None, latitude=None, longitude=None, battery_percentage=None, ip_address=None):
     activity_dict, eff_latitude, eff_longitude = extract_coordinates(log_input, latitude, longitude)
     eff_battery = extract_battery_percentage(activity_dict, battery_percentage)
+    eff_ip = extract_ip_address(activity_dict, ip_address)
     log_data["log"] = json.dumps(activity_dict, indent=2)
+    if eff_ip:
+        log_data["ip_address"] = eff_ip
     if eff_longitude:
         log_data["longitude"] = eff_longitude
     if eff_latitude:
@@ -678,7 +701,7 @@ def attach_device_telemetry(log_data, log_input=None, latitude=None, longitude=N
     return log_data
 
 
-def record_attendance_log(employee, log_type, similarity=None, punch_category=None, employee_name=None, notes=None, longitude=None, latitude=None, log=None, designation=None, department=None, battery_percentage=None):
+def record_attendance_log(employee, log_type, similarity=None, punch_category=None, employee_name=None, notes=None, longitude=None, latitude=None, log=None, designation=None, department=None, battery_percentage=None, ip_address=None):
     try:
         checkin_time = now_datetime()
         if not employee_name:
@@ -705,6 +728,7 @@ def record_attendance_log(employee, log_type, similarity=None, punch_category=No
             latitude=latitude,
             longitude=longitude,
             battery_percentage=battery_percentage,
+            ip_address=ip_address,
         )
 
         log_doc = frappe.get_doc(log_data)

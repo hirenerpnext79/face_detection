@@ -16,6 +16,7 @@
   "action",
   "punch_category",
   "similarity_score",
+  "ip_address",
   "column_break_aqcf",
   "longitude",
   "latitude",
@@ -154,10 +155,17 @@
    "label": "Designation",
    "options": "Designation",
    "read_only": 1
+  },
+  {
+   "fieldname": "ip_address",
+   "fieldtype": "Data",
+   "label": "IP Address",
+   "precision": "4",
+   "read_only": 1
   }
  ],
  "links": [],
- "modified": "2026-12-11 18:53:02.379037",
+ "modified": "2026-12-14 10:24:28.019348",
  "modified_by": "Administrator",
  "module": "Hns Face Biometric",
  "name": "Hns Face Biometric Log",

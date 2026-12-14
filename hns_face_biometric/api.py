@@ -171,7 +171,7 @@ def confirm_attendance():
                 details=validation.get("details"),
             )
 
-        final_log_type = validation.get("next_action") or requested_log_type or "IN"
+        final_log_type = validation.get("next_action") or "IN"
         effective_category = validation.get("punch_category") or punch_category
         log_emp_name = emp_info.employee_name or emp_info.name
         similarity = data.get("similarity")
@@ -189,6 +189,7 @@ def confirm_attendance():
             designation=emp_info.designation,
             department=emp_info.department,
             battery_percentage=data.get("battery_percentage"),
+            ip_address=data.get("ip_address"),
         )
         return _success_response(
             f"Successfully marked {final_log_type} for {log_emp_name}",
@@ -227,6 +228,7 @@ def record_rejected_punch():
             latitude=data.get("latitude"),
             longitude=data.get("longitude"),
             battery_percentage=data.get("battery_percentage"),
+            ip_address=data.get("ip_address"),
         )
         log_doc = frappe.get_doc(log_data)
         log_doc.insert(ignore_permissions=True)

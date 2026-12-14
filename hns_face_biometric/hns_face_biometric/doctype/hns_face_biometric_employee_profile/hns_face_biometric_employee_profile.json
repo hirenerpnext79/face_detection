@@ -1,7 +1,7 @@
 {
  "actions": [],
  "autoname": "FBP-.#####",
- "creation": "2026-12-11 11:55:10.459669",
+ "creation": "2026-12-11 18:48:14.347676",
  "doctype": "DocType",
  "engine": "InnoDB",
  "field_order": [
@@ -22,6 +22,7 @@
    "fieldtype": "Link",
    "in_list_view": 1,
    "label": "Employee",
+   "link_filters": "[[\"Employee\",\"status\",\"=\",\"Active\"]]",
    "options": "Employee",
    "reqd": 1,
    "set_only_once": 1,
@@ -59,6 +60,7 @@
   {
    "fieldname": "embedding",
    "fieldtype": "Long Text",
+   "label": "Embedding",
    "no_copy": 1,
    "read_only": 1
   },
@@ -94,7 +96,7 @@
   }
  ],
  "links": [],
- "modified": "2026-12-11 18:48:00.000000",
+ "modified": "2026-12-14 16:23:19.356259",
  "modified_by": "Administrator",
  "module": "Hns Face Biometric",
  "name": "Hns Face Biometric Employee Profile",

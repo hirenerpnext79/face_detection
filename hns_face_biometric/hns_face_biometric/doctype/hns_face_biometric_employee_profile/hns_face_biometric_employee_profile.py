@@ -2,7 +2,7 @@ import json
 import frappe
 from frappe.model.document import Document
 from frappe.utils import now_datetime
-from hns_face_biometric.face_auth import extract_embedding_from_file_or_data
+from hns_face_biometric.face_auth import clear_employee_embedding_cache, extract_embedding_from_file_or_data
 
 
 class HnsFaceBiometricEmployeeProfile(Document):
@@ -69,4 +69,13 @@ class HnsFaceBiometricEmployeeProfile(Document):
         except Exception:
             frappe.log_error(frappe.get_traceback(), "Hns Face Biometric: check enrollment status failed")
             raise
+
+    def on_update(self):
+        clear_employee_embedding_cache(self.employee)
+        doc_before = self.get_doc_before_save()
+        if doc_before and doc_before.employee and doc_before.employee != self.employee:
+            clear_employee_embedding_cache(doc_before.employee)
+
+    def on_trash(self):
+        clear_employee_embedding_cache(self.employee)
 

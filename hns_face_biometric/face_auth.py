@@ -34,7 +34,7 @@ def _get_face_app():
                 providers=["CPUExecutionProvider"],
                 allowed_modules=["detection", "recognition"],
             )
-            _face_app.prepare(ctx_id=-1, det_size=(480, 480))
+            _face_app.prepare(ctx_id=-1, det_size=(320, 320))
         except Exception:
             frappe.log_error(frappe.get_traceback(), "Hns Face Biometric: model initialization failed")
             frappe.throw("Face model could not be initialized. Verify InsightFace installation and server logs.")
@@ -136,13 +136,25 @@ def extract_embedding_from_file_or_data(image_input):
     return _extract_embedding_from_array(image)
 
 
-def _load_active_profiles():
-    if not frappe.session.user or frappe.session.user == "Guest":
-        frappe.throw("Please log in with an employee account.")
+def _embedding_cache_key(employee):
+    return f"hns_face_biometric:profile_emb:{employee}"
 
-    employee = frappe.db.get_value("Employee", {"user_id": frappe.session.user, "status": "Active"}, "name")
-    if not employee:
-        frappe.throw("No active employee found for the current logged-in user.")
+
+def clear_employee_embedding_cache(employee):
+    if employee:
+        frappe.cache.delete_value(_embedding_cache_key(employee))
+
+
+def _load_employee_embedding(employee):
+    cache_key = _embedding_cache_key(employee)
+    cached = frappe.cache.get_value(cache_key)
+    if isinstance(cached, list) and cached:
+        try:
+            arr = np.asarray(cached, dtype=np.float32)
+            if arr.ndim == 1 and arr.size > 0:
+                return arr.reshape(1, -1)
+        except Exception:
+            pass
 
     profile = frappe.db.get_value(
         "Hns Face Biometric Employee Profile",
@@ -157,9 +169,26 @@ def _load_active_profiles():
         arr = np.asarray(json.loads(profile.embedding), dtype=np.float32)
         norm = float(np.linalg.norm(arr))
         if norm > 0:
-            return (arr / norm).reshape(1, -1), [profile.employee]
+            normed = arr / norm
+            frappe.cache.set_value(cache_key, normed.tolist(), expires_in_sec=3600)
+            return normed.reshape(1, -1)
     except Exception:
         pass
+
+    return np.empty((0, 512), dtype=np.float32)
+
+
+def _load_active_profiles():
+    if not frappe.session.user or frappe.session.user == "Guest":
+        frappe.throw("Please log in with an employee account.")
+
+    employee = frappe.db.get_value("Employee", {"user_id": frappe.session.user, "status": "Active"}, "name")
+    if not employee:
+        frappe.throw("No active employee found for the current logged-in user.")
+
+    matrix = _load_employee_embedding(employee)
+    if matrix.shape[0] > 0:
+        return matrix, [employee]
 
     return np.empty((0, 512), dtype=np.float32), []
 
@@ -175,9 +204,12 @@ def _get_similarity_threshold():
     return MATCH_THRESHOLD
 
 
-def find_best_match(probe_embedding):
+def find_best_match(probe_embedding, employee=None, matrix=None):
     try:
-        matrix, employees = _load_active_profiles()
+        if matrix is not None and employee:
+            employees = [employee]
+        else:
+            matrix, employees = _load_active_profiles()
         if matrix.shape[0] == 0:
             return None
 
@@ -781,6 +813,7 @@ def enroll_employee_face(emp, image_data, re_enroll=0):
         profile.insert(ignore_permissions=True)
 
     face_photo_url = _save_enrolled_face_photo(profile.name, image_data)
+    clear_employee_embedding_cache(emp.name)
     frappe.db.commit()
     return {
         "ok": True,
@@ -793,8 +826,17 @@ def enroll_employee_face(emp, image_data, re_enroll=0):
 
 
 def authenticate_face(image_data, resolve_employee_fn, punch_category=None, log_type=None):
+    if not frappe.session.user or frappe.session.user == "Guest":
+        frappe.throw("Please log in with an employee account.")
+
+    emp = resolve_employee_fn(current_user=1)
+    if not emp or emp.status != "Active":
+        frappe.throw("No active employee found for the current logged-in user.")
+
+    matched_employee = emp.name
+    matrix = _load_employee_embedding(matched_employee)
     probe = extract_embedding_from_file_or_data(image_data)
-    match = find_best_match(probe)
+    match = find_best_match(probe, employee=matched_employee, matrix=matrix)
     if not match:
         return {
             "ok": False,
@@ -802,11 +844,6 @@ def authenticate_face(image_data, resolve_employee_fn, punch_category=None, log_
             "face_detected": True,
             "message": "No enrolled employee matched confidently. Please adjust lighting or verify enrollment.",
         }
-
-    matched_employee = match["employee"]
-    emp = resolve_employee_fn(matched_employee)
-    if not emp or emp.status != "Active":
-        frappe.throw("The matched employee is not active.")
 
     emp_name = emp.employee_name or emp.name
     today_logs = get_employee_today_logs(matched_employee)

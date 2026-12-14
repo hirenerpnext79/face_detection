@@ -1,6 +1,6 @@
 {
  "actions": [],
- "creation": "2026-12-12 11:33:24.164623",
+ "creation": "2026-12-14 10:48:36.332269",
  "doctype": "DocType",
  "engine": "InnoDB",
  "field_order": [
@@ -13,7 +13,9 @@
   "auto_detect",
   "manual_mode",
   "auto_confirm",
-  "required_notes"
+  "required_notes",
+  "section_break_tbxl",
+  "hns_face_biometric_admin_user"
  ],
  "fields": [
   {
@@ -85,13 +87,23 @@
    "fieldname": "required_notes",
    "fieldtype": "Check",
    "label": "Required Notes?"
+  },
+  {
+   "fieldname": "section_break_tbxl",
+   "fieldtype": "Section Break"
+  },
+  {
+   "fieldname": "hns_face_biometric_admin_user",
+   "fieldtype": "Table",
+   "label": "Hns Face Biometric Admin User",
+   "options": "Hns Face Biometric Admin User"
   }
  ],
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-14 10:47:54.327234",
+ "modified": "2026-12-14 17:47:13.499906",
  "modified_by": "Administrator",
  "module": "Hns Face Biometric",
  "name": "Hns Face Biometric Default Setting",

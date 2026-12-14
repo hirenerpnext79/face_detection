@@ -20,7 +20,6 @@
   {
    "fieldname": "employee",
    "fieldtype": "Link",
-   "in_list_view": 1,
    "label": "Employee",
    "link_filters": "[[\"Employee\",\"status\",\"=\",\"Active\"]]",
    "options": "Employee",
@@ -96,7 +95,7 @@
   }
  ],
  "links": [],
- "modified": "2026-12-14 16:23:19.356259",
+ "modified": "2026-12-14 17:06:20.932403",
  "modified_by": "Administrator",
  "module": "Hns Face Biometric",
  "name": "Hns Face Biometric Employee Profile",

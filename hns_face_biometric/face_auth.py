@@ -137,29 +137,31 @@ def extract_embedding_from_file_or_data(image_input):
 
 
 def _load_active_profiles():
-    profiles = frappe.get_all(
+    if not frappe.session.user or frappe.session.user == "Guest":
+        frappe.throw("Please log in with an employee account.")
+
+    employee = frappe.db.get_value("Employee", {"user_id": frappe.session.user, "status": "Active"}, "name")
+    if not employee:
+        frappe.throw("No active employee found for the current logged-in user.")
+
+    profile = frappe.db.get_value(
         "Hns Face Biometric Employee Profile",
-        filters={"active": 1, "is_enrolled": 1},
-        fields=["employee", "embedding"],
-        limit_page_length=10000,
+        {"employee": employee, "active": 1, "is_enrolled": 1},
+        ["employee", "embedding"],
+        as_dict=True,
     )
+    if not profile or not profile.embedding:
+        frappe.throw("Face profile is not enrolled for this employee.")
 
-    valid_embeddings = []
-    valid_employees = []
-    for profile in profiles:
-        try:
-            if not profile.embedding:
-                continue
-            arr = np.asarray(json.loads(profile.embedding), dtype=np.float32)
-            norm = float(np.linalg.norm(arr))
-            if norm > 0:
-                valid_embeddings.append(arr / norm)
-                valid_employees.append(profile.employee)
-        except Exception:
-            continue
+    try:
+        arr = np.asarray(json.loads(profile.embedding), dtype=np.float32)
+        norm = float(np.linalg.norm(arr))
+        if norm > 0:
+            return (arr / norm).reshape(1, -1), [profile.employee]
+    except Exception:
+        pass
 
-    matrix = np.vstack(valid_embeddings) if valid_embeddings else np.empty((0, 512), dtype=np.float32)
-    return matrix, valid_employees
+    return np.empty((0, 512), dtype=np.float32), []
 
 
 def _get_similarity_threshold():
@@ -185,13 +187,14 @@ def find_best_match(probe_embedding):
         normed_probe = probe_embedding / probe_norm
 
         scores = np.dot(matrix, normed_probe)
-        best_idx = int(np.argmax(scores))
-        best_score = float(scores[best_idx])
+        best_score = float(scores[0])
         threshold = _get_similarity_threshold()
 
         if best_score >= threshold:
-            return {"employee": employees[best_idx], "similarity": best_score}
+            return {"employee": employees[0], "similarity": best_score}
         return None
+    except frappe.ValidationError:
+        raise
     except Exception:
         frappe.log_error(frappe.get_traceback(), "Hns Face Biometric: find_best_match error")
         return None
@@ -645,46 +648,13 @@ def fetch_formatted_address(latitude, longitude):
         return None
 
 
-def extract_ip_address(log_input=None, ip_address=None):
-    if ip_address not in (None, ""):
-        text = str(ip_address).strip()
-        if text:
-            return text
-
-    request_ip = None
-    try:
-        request_ip = frappe.local.request_ip
-    except Exception:
-        request_ip = None
-
-    if not request_ip:
-        try:
-            forwarded = frappe.get_request_header("X-Forwarded-For")
-            if forwarded:
-                request_ip = forwarded.split(",")[0].strip()
-            elif getattr(frappe, "request", None):
-                request_ip = frappe.request.remote_addr
-        except Exception:
-            request_ip = None
-
-    if request_ip and str(request_ip).strip() not in ("127.0.0.1", "::1"):
-        return str(request_ip).strip()
-
-    activity_dict = log_input if isinstance(log_input, dict) else parse_activity_log(log_input)
-    loc = activity_dict.get("location") if isinstance(activity_dict.get("location"), dict) else {}
-    client_ip = activity_dict.get("ip_address") or activity_dict.get("ip") or loc.get("ip")
-    if client_ip not in (None, ""):
-        text = str(client_ip).strip()
-        if text:
-            return text
-
-    return str(request_ip).strip() if request_ip else None
-
-
-def attach_device_telemetry(log_data, log_input=None, latitude=None, longitude=None, battery_percentage=None, ip_address=None):
-    activity_dict, eff_latitude, eff_longitude = extract_coordinates(log_input, latitude, longitude)
-    eff_battery = extract_battery_percentage(activity_dict, battery_percentage)
-    eff_ip = extract_ip_address(activity_dict, ip_address)
+def attach_device_telemetry(log_data, telemetry=None):
+    source = telemetry or {}
+    activity_dict, eff_latitude, eff_longitude = extract_coordinates(
+        source.get("log"), source.get("latitude"), source.get("longitude")
+    )
+    eff_battery = extract_battery_percentage(activity_dict, source.get("battery_percentage"))
+    eff_ip = str(source.get("ip_address") or activity_dict.get("ip_address") or activity_dict.get("ip") or "").strip() or None
     log_data["log"] = json.dumps(activity_dict, indent=2)
     if eff_ip:
         log_data["ip_address"] = eff_ip
@@ -701,34 +671,34 @@ def attach_device_telemetry(log_data, log_input=None, latitude=None, longitude=N
     return log_data
 
 
-def record_attendance_log(employee, log_type, similarity=None, punch_category=None, employee_name=None, notes=None, longitude=None, latitude=None, log=None, designation=None, department=None, battery_percentage=None, ip_address=None):
+def record_attendance_log(emp, punch_data=None):
     try:
+        payload = punch_data or {}
         checkin_time = now_datetime()
-        if not employee_name:
-            employee_name = frappe.db.get_value("Employee", employee, "employee_name") or employee
+        employee = emp.name
+        employee_name = emp.employee_name or employee
+        log_type = payload.get("log_type")
+        punch_category = payload.get("punch_category")
         if not punch_category:
             default_settings = frappe.get_cached_doc("Hns Face Biometric Default Setting")
             punch_category = default_settings.punching_category or "Attendance"
 
+        similarity = payload.get("similarity")
         log_data = attach_device_telemetry(
             {
                 "doctype": "Hns Face Biometric Log",
                 "employee": employee,
-                "employee_name": employee_name or employee,
-                "department": department,
-                "designation": designation,
+                "employee_name": employee_name,
+                "department": emp.department,
+                "designation": emp.designation,
                 "log_type": log_type,
                 "action": "Confirm",
                 "punch_category": punch_category,
                 "time": checkin_time,
-                "similarity_score": similarity,
-                "notes": notes or "",
+                "similarity_score": float(similarity) if similarity not in (None, "") else None,
+                "notes": (payload.get("notes") or "").strip(),
             },
-            log_input=log,
-            latitude=latitude,
-            longitude=longitude,
-            battery_percentage=battery_percentage,
-            ip_address=ip_address,
+            payload,
         )
 
         log_doc = frappe.get_doc(log_data)
@@ -773,10 +743,10 @@ def _save_enrolled_face_photo(profile_name, image_data):
     return file_doc.file_url
 
 
-def enroll_employee_face(emp_info, image_data, re_enroll=0):
+def enroll_employee_face(emp, image_data, re_enroll=0):
     existing_profile = frappe.db.get_value(
         "Hns Face Biometric Employee Profile",
-        {"employee": emp_info.name},
+        {"employee": emp.name},
         ["name", "is_enrolled", "embedding"],
         as_dict=True,
     )
@@ -785,15 +755,15 @@ def enroll_employee_face(emp_info, image_data, re_enroll=0):
         return {
             "ok": False,
             "already_enrolled": True,
-            "message": f"Face profile is already enrolled for this employee ({emp_info.name}).",
+            "message": f"Face profile is already enrolled for this employee ({emp.name}).",
         }
 
     embedding = extract_embedding_from_file_or_data(image_data)
     profile_name = existing_profile.name if existing_profile else None
-    emp_name = emp_info.employee_name or emp_info.name
+    emp_name = emp.employee_name or emp.name
 
     values = {
-        "employee": emp_info.name,
+        "employee": emp.name,
         "employee_name": emp_name,
         "active": 1,
         "is_enrolled": 1,
@@ -814,9 +784,9 @@ def enroll_employee_face(emp_info, image_data, re_enroll=0):
     frappe.db.commit()
     return {
         "ok": True,
-        "message": f"Face profile enrolled successfully for {emp_info.name}.",
+        "message": f"Face profile enrolled successfully for {emp.name}.",
         "data": {
-            "employee": emp_info.name,
+            "employee": emp.name,
             "face_photo": face_photo_url,
         },
     }
@@ -825,7 +795,6 @@ def enroll_employee_face(emp_info, image_data, re_enroll=0):
 def authenticate_face(image_data, resolve_employee_fn, punch_category=None, log_type=None):
     probe = extract_embedding_from_file_or_data(image_data)
     match = find_best_match(probe)
-
     if not match:
         return {
             "ok": False,
@@ -835,61 +804,51 @@ def authenticate_face(image_data, resolve_employee_fn, punch_category=None, log_
         }
 
     matched_employee = match["employee"]
-    emp_info = resolve_employee_fn(matched_employee)
-    if not emp_info or emp_info.status != "Active":
-        return {
-            "ok": False,
-            "matched": False,
-            "face_detected": True,
-            "message": "The matched employee is not active.",
-        }
+    emp = resolve_employee_fn(matched_employee)
+    if not emp or emp.status != "Active":
+        frappe.throw("The matched employee is not active.")
 
-    emp_name = emp_info.employee_name or emp_info.name
-    emp_dept = emp_info.department or ""
-    emp_desig = emp_info.designation or ""
-
+    emp_name = emp.employee_name or emp.name
     today_logs = get_employee_today_logs(matched_employee)
     requested_action = (log_type or "").strip().upper()
     target_action = requested_action if requested_action in ("IN", "OUT") else None
     validation = validate_biometric_setting(
-        emp_info,
+        emp,
         target_action,
         punch_category=punch_category or None,
         today_logs=today_logs,
     )
     resolved_action = validation.get("next_action") or target_action or "IN"
+
     if not validation.get("valid"):
+        res = {
+            "ok": False,
+            "matched": True,
+            "employee": matched_employee,
+            "employee_name": emp_name,
+            "message": validation.get("message"),
+        }
+        if validation.get("details"):
+            res["details"] = validation.get("details")
         if validation.get("out_time_blocked"):
-            return {
-                "ok": False,
-                "matched": True,
+            res.update({
                 "out_time_blocked": True,
-                "employee": matched_employee,
-                "employee_name": emp_name,
                 "allowed_time": validation.get("allowed_time"),
                 "last_punch_time": validation.get("last_punch_time"),
                 "last_log_type": validation.get("last_log_type"),
                 "next_action": resolved_action,
-                "message": validation.get("message"),
-                "details": validation.get("details"),
-            }
-        return {
-            "ok": False,
-            "matched": True,
-            "validation_failed": True,
-            "employee": matched_employee,
-            "employee_name": emp_name,
-            "message": validation.get("message"),
-            "details": validation.get("details"),
-        }
+            })
+        else:
+            res["validation_failed"] = True
+        return res
 
     return {
         "ok": True,
         "matched": True,
         "employee": matched_employee,
         "employee_name": emp_name,
-        "department": emp_dept,
-        "designation": emp_desig,
+        "designation": emp.designation or "",
+        "department": emp.department or "",
         "similarity": round(match["similarity"], 4),
         "auto_action": resolved_action,
         "punch_category": validation.get("punch_category"),

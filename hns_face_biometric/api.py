@@ -1,5 +1,3 @@
-import re
-
 import frappe
 from frappe.utils import cint, format_datetime, format_time, formatdate, now_datetime, today
 
@@ -33,41 +31,33 @@ DEFAULT_KIOSK_SETTINGS = {
     "mode": "IN",
     "punch_category": "Attendance",
     "refresh_log_seconds": 10,
+    "is_admin_user": 0,
 }
 
 
-def _success_response(message="", data=None):
-    res = {"ok": True, "message": message}
-    if data is not None:
-        res["data"] = data
-    return res
+def _is_biometric_admin_user():
+    user = frappe.session.user
+    if not user or user == "Guest":
+        return False
+    try:
+        default_settings = frappe.get_cached_doc("Hns Face Biometric Default Setting")
+        admin_users = {
+            row.user for row in (default_settings.hns_face_biometric_admin_user or []) if row.user
+        }
+        return user in admin_users
+    except Exception:
+        return False
 
 
-def _error_response(message="", details=None, extra=None):
-    res = {"ok": False, "message": message}
-    if details:
-        res["details"] = details
-    if extra:
-        res.update(extra)
-    return res
-
-
-def _get_clean_error_message(e):
-    error_msg = str(e)
-    if "TimestampMismatchError" in repr(e) or "has been modified" in error_msg:
-        match = re.search(r"Error: Document has been modified.*?Please refresh to get the latest document\.", error_msg)
-        return match.group(0) if match else "Document has been modified after you opened it. Please refresh to get the latest document."
-    if "PermissionError" in repr(e) or "Does not have permission" in error_msg:
-        return "Permission Denied: You do not have access to this document."
-    return error_msg
-
-
-def _handle_api_error(e, log_title, prefix="", extra=None):
-    if isinstance(e, frappe.ValidationError):
+def _api_error(err, title="", prefix="", extra=None):
+    msg = str(err)
+    if isinstance(err, frappe.ValidationError):
         frappe.clear_messages()
-        return _error_response(_get_clean_error_message(e), extra=extra)
-    frappe.log_error(frappe.get_traceback(), log_title)
-    return _error_response(f"{prefix}{_get_clean_error_message(e)}", extra=extra)
+    elif isinstance(err, Exception):
+        frappe.log_error(frappe.get_traceback(), title or "Hns Face Biometric: API error")
+        msg = f"{prefix}{msg}"
+
+    return {"ok": False, "message": msg, **(extra or {})}
 
 
 def _normalize_log_type(value, default=None):
@@ -76,12 +66,12 @@ def _normalize_log_type(value, default=None):
 
 
 def _get_active_employee(employee, missing_msg, inactive_msg):
-    emp_info = get_employee_details(employee) if employee else None
-    if not emp_info:
+    emp = get_employee_details(employee) if employee else None
+    if not emp:
         frappe.throw(missing_msg)
-    if emp_info.status != "Active":
+    if emp.status != "Active":
         frappe.throw(inactive_msg)
-    return emp_info
+    return emp
 
 
 @frappe.whitelist(allow_guest=True)
@@ -99,6 +89,10 @@ def get_employee_details(employee=None, current_user=0):
                 EMPLOYEE_FIELDS,
                 as_dict=True,
             )
+
+        if not _is_biometric_admin_user():
+            curr = get_employee_details(current_user=1)
+            return [curr] if curr else []
 
         return frappe.db.get_all(
             "Employee",
@@ -119,14 +113,17 @@ def warmup_model():
 @frappe.whitelist(allow_guest=True)
 def enroll_face(employee, image_data, re_enroll=0):
     try:
-        emp_info = _get_active_employee(
+        emp = _get_active_employee(
             employee,
             "A valid Employee ID is required.",
             "Only active employees can be enrolled.",
         )
-        return enroll_employee_face(emp_info, image_data, re_enroll=re_enroll)
+        if not _is_biometric_admin_user():
+            if not frappe.session.user or frappe.session.user == "Guest" or emp.user_id != frappe.session.user:
+                frappe.throw("You do not have permission to enroll other employees.")
+        return enroll_employee_face(emp, image_data, re_enroll=re_enroll)
     except Exception as e:
-        return _handle_api_error(e, "Hns Face Biometric: enroll_face failed", prefix="Enrollment failed: ")
+        return _api_error(e, "Hns Face Biometric: enroll_face failed", prefix="Enrollment failed: ")
 
 
 @frappe.whitelist(allow_guest=True)
@@ -139,11 +136,10 @@ def identify_employee(image_data, punch_category=None, log_type=None):
             log_type=log_type,
         )
     except Exception as e:
-        return _handle_api_error(
+        return _api_error(
             e,
             "Hns Face Biometric: identify_employee failed",
             prefix="Face identification failed: ",
-            extra={"matched": False},
         )
 
 
@@ -151,7 +147,7 @@ def identify_employee(image_data, punch_category=None, log_type=None):
 def confirm_attendance():
     try:
         data = frappe.form_dict
-        emp_info = _get_active_employee(
+        emp = _get_active_employee(
             data.get("employee"),
             "Valid employee record is required.",
             "Only active employees can check in/out.",
@@ -164,44 +160,38 @@ def confirm_attendance():
         requested_log_type = _normalize_log_type(data.get("log_type"))
         punch_category = data.get("punch_category")
 
-        validation = validate_biometric_setting(emp_info, requested_log_type, punch_category=punch_category)
+        validation = validate_biometric_setting(emp, requested_log_type, punch_category=punch_category)
         if not validation.get("valid"):
-            return _error_response(
+            return _api_error(
                 validation.get("message") or "Biometric setting validation failed.",
-                details=validation.get("details"),
+                extra={"details": validation.get("details")} if validation.get("details") else None,
             )
 
         final_log_type = validation.get("next_action") or "IN"
         effective_category = validation.get("punch_category") or punch_category
-        log_emp_name = emp_info.employee_name or emp_info.name
-        similarity = data.get("similarity")
+        log_emp_name = emp.employee_name or emp.name
 
         log_record = record_attendance_log(
-            employee=emp_info.name,
-            log_type=final_log_type,
-            similarity=float(similarity) if similarity not in (None, "") else None,
-            punch_category=effective_category,
-            employee_name=log_emp_name,
-            notes=notes,
-            longitude=data.get("longitude"),
-            latitude=data.get("latitude"),
-            log=data.get("log"),
-            designation=emp_info.designation,
-            department=emp_info.department,
-            battery_percentage=data.get("battery_percentage"),
-            ip_address=data.get("ip_address"),
-        )
-        return _success_response(
-            f"Successfully marked {final_log_type} for {log_emp_name}",
+            emp,
             {
+                **data,
+                "log_type": final_log_type,
+                "punch_category": effective_category,
+                "notes": notes,
+            },
+        )
+        return {
+            "ok": True,
+            "message": f"Successfully marked {final_log_type} for {log_emp_name}",
+            "data": {
                 "name": log_record.name,
-                "employee": emp_info.name,
+                "employee": emp.name,
                 "log_type": final_log_type,
                 "punch_category": log_record.punch_category,
             },
-        )
+        }
     except Exception as e:
-        return _handle_api_error(e, "Hns Face Biometric: confirm_attendance failed", prefix="Failed to record attendance: ")
+        return _api_error(e, "Hns Face Biometric: confirm_attendance failed", prefix="Failed to record attendance: ")
 
 
 @frappe.whitelist(allow_guest=True)
@@ -209,33 +199,29 @@ def record_rejected_punch():
     try:
         data = frappe.form_dict
         employee = data.get("employee")
-        emp_info = get_employee_details(employee) if employee else None
+        emp = get_employee_details(employee) if employee else None
 
         log_data = attach_device_telemetry(
             {
                 "doctype": "Hns Face Biometric Log",
-                "employee": emp_info.name if emp_info else None,
-                "employee_name": (emp_info.employee_name or emp_info.name) if emp_info else "Unidentified Person",
-                "department": emp_info.department if emp_info else None,
-                "designation": emp_info.designation if emp_info else None,
+                "employee": emp.name if emp else None,
+                "employee_name": (emp.employee_name or emp.name) if emp else "Unidentified Person",
+                "department": emp.department if emp else None,
+                "designation": emp.designation if emp else None,
                 "log_type": _normalize_log_type(data.get("log_type"), default="IN"),
                 "action": "Reject",
                 "punch_category": data.get("punch_category") or "Attendance",
                 "time": now_datetime(),
                 "notes": data.get("reason") or "",
             },
-            log_input=data.get("log"),
-            latitude=data.get("latitude"),
-            longitude=data.get("longitude"),
-            battery_percentage=data.get("battery_percentage"),
-            ip_address=data.get("ip_address"),
+            data,
         )
         log_doc = frappe.get_doc(log_data)
         log_doc.insert(ignore_permissions=True)
         frappe.db.commit()
-        return _success_response("Rejection logged successfully.", {"name": log_doc.name})
+        return {"ok": True, "message": "Rejection logged successfully.", "data": {"name": log_doc.name}}
     except Exception as e:
-        return _handle_api_error(e, "Hns Face Biometric: record_rejected_punch failed", prefix="Failed to record rejection log: ")
+        return _api_error(e, "Hns Face Biometric: record_rejected_punch failed", prefix="Failed to record rejection log: ")
 
 
 @frappe.whitelist(allow_guest=True)
@@ -245,7 +231,12 @@ def get_face_profile_status(employee=None):
             curr = get_employee_details(current_user=1)
             employee = curr.name if curr else None
         if not employee:
-            frappe.throw("Employee is required.")
+            return {
+                "ok": False,
+                "enrolled": False,
+                "employee": None,
+                "message": "No active employee found for the current logged-in user.",
+            }
 
         profile = frappe.db.get_value(
             "Hns Face Biometric Employee Profile",
@@ -287,6 +278,7 @@ def get_kiosk_settings():
             "mode": default_settings.mode or "IN",
             "punch_category": default_settings.punching_category or "Attendance",
             "refresh_log_seconds": cint(default_settings.refresh_log_seconds),
+            "is_admin_user": 1 if _is_biometric_admin_user() else 0,
         }
     except Exception:
         frappe.log_error(frappe.get_traceback(), "Hns Face Biometric: get_kiosk_settings failed")
@@ -298,8 +290,19 @@ def get_hns_face_biometric_logs(log_date=None, limit=50, employee=None):
     try:
         target_date = log_date or today()
         filters = {"time": ["between", [f"{target_date} 00:00:00", f"{target_date} 23:59:59"]]}
-        if employee:
-            filters["employee"] = employee
+        if _is_biometric_admin_user():
+            if employee:
+                filters["employee"] = employee
+        else:
+            curr = get_employee_details(current_user=1)
+            if not curr:
+                return {
+                    "ok": True,
+                    "formatted_date": formatdate(target_date),
+                    "logs": [],
+                    "count": 0,
+                }
+            filters["employee"] = curr.name
 
         logs = frappe.db.get_all(
             "Hns Face Biometric Log",
@@ -327,8 +330,9 @@ def get_hns_face_biometric_logs(log_date=None, limit=50, employee=None):
             "count": len(formatted_logs),
         }
     except Exception as e:
-        frappe.log_error(frappe.get_traceback(), "Hns Face Biometric: get_face_biometric_logs failed")
-        return _error_response(
-            f"Failed to load attendance logs: {_get_clean_error_message(e)}",
+        return _api_error(
+            e,
+            "Hns Face Biometric: get_face_biometric_logs failed",
+            prefix="Failed to load attendance logs: ",
             extra={"logs": [], "count": 0},
         )

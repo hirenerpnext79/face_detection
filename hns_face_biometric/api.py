@@ -153,14 +153,14 @@ def confirm_attendance():
             "Only active employees can check in/out.",
         )
         notes = (data.get("notes") or "").strip()
-        default_settings = frappe.get_cached_doc("Hns Face Biometric Default Setting")
-        if cint(default_settings.required_notes) and not notes:
+        if cint(frappe.get_cached_doc("Hns Face Biometric Default Setting").required_notes) and not notes:
             frappe.throw("Notes are required.")
 
-        requested_log_type = _normalize_log_type(data.get("log_type"))
-        punch_category = data.get("punch_category")
-
-        validation = validate_biometric_setting(emp, requested_log_type, punch_category=punch_category)
+        validation = validate_biometric_setting(
+            emp,
+            _normalize_log_type(data.get("log_type")),
+            punch_category=data.get("punch_category"),
+        )
         if not validation.get("valid"):
             return _api_error(
                 validation.get("message") or "Biometric setting validation failed.",
@@ -168,21 +168,18 @@ def confirm_attendance():
             )
 
         final_log_type = validation.get("next_action") or "IN"
-        effective_category = validation.get("punch_category") or punch_category
-        log_emp_name = emp.employee_name or emp.name
-
         log_record = record_attendance_log(
             emp,
             {
                 **data,
                 "log_type": final_log_type,
-                "punch_category": effective_category,
+                "punch_category": validation.get("punch_category") or data.get("punch_category"),
                 "notes": notes,
             },
         )
         return {
             "ok": True,
-            "message": f"Successfully marked {final_log_type} for {log_emp_name}",
+            "message": f"Successfully marked {final_log_type} for {emp.employee_name or emp.name}",
             "data": {
                 "name": log_record.name,
                 "employee": emp.name,
@@ -198,8 +195,7 @@ def confirm_attendance():
 def record_rejected_punch():
     try:
         data = frappe.form_dict
-        employee = data.get("employee")
-        emp = get_employee_details(employee) if employee else None
+        emp = get_employee_details(data.get("employee")) if data.get("employee") else None
 
         log_data = attach_device_telemetry(
             {

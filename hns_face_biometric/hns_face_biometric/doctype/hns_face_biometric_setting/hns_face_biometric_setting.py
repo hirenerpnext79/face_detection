@@ -9,18 +9,26 @@ class HnsFaceBiometricSetting(Document):
         self._validate_shift_windows()
 
     def _validate_unique_scope(self):
-        filters = {
-            "company": self.company,
-            "branch": self.branch,
-            "department": self.department,
-        }
+        filters = {"company": self.company}
         if self.name:
             filters["name"] = ["!=", self.name]
-        existing = frappe.db.get_value("Hns Face Biometric Setting", filters, "name")
-        if existing:
-            frappe.throw(
-                f"Hns Face Biometric Setting '{existing}' already exists for Company '{self.company}', Branch '{self.branch}', Department '{self.department}'."
-            )
+        existing_rows = frappe.db.get_all(
+            "Hns Face Biometric Setting",
+            filters=filters,
+            fields=["name", "branch", "department"],
+        )
+        target_branch = self.branch or ""
+        target_department = self.department or ""
+        for row in existing_rows:
+            if (row.branch or "") == target_branch and (row.department or "") == target_department:
+                scope_parts = [f"Company '{self.company}'"]
+                if target_branch:
+                    scope_parts.append(f"Branch '{target_branch}'")
+                if target_department:
+                    scope_parts.append(f"Department '{target_department}'")
+                frappe.throw(
+                    f"Hns Face Biometric Setting '{row.name}' already exists for {', '.join(scope_parts)}."
+                )
 
     def _validate_shift_windows(self):
         seen_by_category = {}
